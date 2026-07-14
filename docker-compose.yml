@@ -2,7 +2,7 @@ version: "3.8"
 
 services:
   temp-mail:
-    image: neixin/temp-mail:v3.2
+    image: neixin/temp-mail:latest
     container_name: temp-mail
     restart: unless-stopped
 
@@ -13,15 +13,8 @@ services:
     environment:
       HTTP_ADDR: ":8080"
       SMTP_ADDR: ":25"
-      DOMAIN: "zzii.de"
+      DOMAIN: "example.com"
       MESSAGE_TTL: "180s"
       TZ: "Asia/Shanghai"
       TG_BOT_TOKEN: "${TG_BOT_TOKEN}"
       TG_CHAT_ID: "${TG_CHAT_ID}"
-
-    networks:
-      - de_bridge
-
-networks:
-  de_bridge:
-    external: true
