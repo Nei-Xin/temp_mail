@@ -21,6 +21,8 @@ services:
       - DOMAIN=${DOMAIN:-IP}  # 从 .env 读取，默认使用 IP
       - MESSAGE_TTL=${MESSAGE_TTL:-3600}  # 邮件保留时间（秒），默认 1 小时
       - TZ=${TZ:-Asia/Shanghai}
+      - TG_BOT_TOKEN=${TG_BOT_TOKEN:-}
+      - TG_CHAT_ID=${TG_CHAT_ID:-}
     
     env_file:
       - .env

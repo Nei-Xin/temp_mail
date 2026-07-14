@@ -84,6 +84,22 @@ services:
 | `MESSAGE_TTL` | `30m`       | 邮件保留时间，使用 Go `time.ParseDuration` 语法（如 `10m`、`1h`） |
 | `TZ`          | `UTC`       | 时区设置（Docker 镜像默认 `Asia/Shanghai`） |
 
+## Telegram Bot 邮件转发
+
+同时设置以下两个环境变量后，每封成功接收的邮件都会异步转发到指定 Telegram 会话：
+
+| 变量 | 说明 |
+| ---- | ---- |
+| `TG_BOT_TOKEN` | 从 `@BotFather` 获取的 Bot Token |
+| `TG_CHAT_ID` | 接收通知的用户、群组或频道 Chat ID |
+
+```bash
+TG_BOT_TOKEN=123456:your-token
+TG_CHAT_ID=-1001234567890
+```
+
+请先将 Bot 加入目标群组或频道，并授予发消息权限。两项均未配置时转发功能关闭；只配置其中一项时服务会拒绝启动，避免静默漏发。Telegram 请求通过后台队列发送，不会因为 Telegram 网络异常而影响 SMTP 收信和邮件落库。
+
 ## HTTP API
 
 ### 1. 创建临时邮箱

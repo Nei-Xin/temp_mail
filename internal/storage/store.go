@@ -18,6 +18,8 @@ type Message struct {
 	Snippet   string    `json:"snippet"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// Text contains the decoded plain-text body for internal integrations.
+	Text string `json:"-"`
 	// Raw MIME for full fetch
 	Raw []byte `json:"-"`
 }

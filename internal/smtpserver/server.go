@@ -24,8 +24,16 @@ type Server struct {
 	open   atomic.Bool
 }
 
-func NewServer(store storage.Store, domain string) *Server {
-	be := &backend{store: store, domain: strings.ToLower(domain)}
+type MessageNotifier interface {
+	Notify(storage.Message)
+}
+
+func NewServer(store storage.Store, domain string, notifiers ...MessageNotifier) *Server {
+	var notifier MessageNotifier
+	if len(notifiers) > 0 {
+		notifier = notifiers[0]
+	}
+	be := &backend{store: store, domain: strings.ToLower(domain), notifier: notifier}
 	s := smtp.NewServer(be)
 	s.Domain = domain
 	s.ReadTimeout = 0
@@ -56,12 +64,13 @@ func (s *Server) Shutdown() error {
 }
 
 type backend struct {
-	store  storage.Store
-	domain string
+	store    storage.Store
+	domain   string
+	notifier MessageNotifier
 }
 
 func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	return &session{store: b.store, domain: b.domain}, nil
+	return &session{store: b.store, domain: b.domain, notifier: b.notifier}, nil
 }
 
 type session struct {
@@ -69,6 +78,7 @@ type session struct {
 	domain    string
 	from      string
 	rcptLocal string
+	notifier  MessageNotifier
 }
 
 func (s *session) AuthPlain(username, password string) error { return nil }
@@ -106,6 +116,7 @@ func (s *session) Data(r io.Reader) error {
 	// Parse headers using net/mail to get From and Subject
 	var subj string
 	var snippet string
+	var textBody string
 	from := s.from
 	dec := new(mime.WordDecoder)
 
@@ -164,19 +175,25 @@ func (s *session) Data(r io.Reader) error {
 				t = stripHTMLTags(t)
 			}
 
-			if len(t) > 160 {
-				t = t[:160] + "..."
-			}
-			snippet = t
+			textBody = t
+			snippet = truncateRunes(t, 160)
 		}
 	}
-	_, saveErr := s.store.Save(s.rcptLocal, storage.Message{
+	saved, saveErr := s.store.Save(s.rcptLocal, storage.Message{
+		Address: fmt.Sprintf("%s@%s", s.rcptLocal, s.domain),
 		From:    from,
 		Subject: subj,
 		Snippet: snippet,
+		Text:    textBody,
 		Raw:     raw,
 	})
-	return saveErr
+	if saveErr != nil {
+		return saveErr
+	}
+	if s.notifier != nil {
+		s.notifier.Notify(saved)
+	}
+	return nil
 }
 func (s *session) Reset()        {}
 func (s *session) Logout() error { return nil }
@@ -303,4 +320,12 @@ func decodeQuotedPrintableSimple(data []byte) []byte {
 		}
 	}
 	return result.Bytes()
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "..."
 }
