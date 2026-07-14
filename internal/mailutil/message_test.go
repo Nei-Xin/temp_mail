@@ -1,0 +1,41 @@
+package mailutil
+
+import (
+	"bytes"
+	"encoding/base64"
+	"testing"
+)
+
+func TestParseMessageWithNestedAttachments(t *testing.T) {
+	imageData := []byte{0x89, 0x50, 0x4e, 0x47}
+	documentData := []byte("attachment contents")
+	raw := []byte("From: sender@example.com\r\n" +
+		"To: inbox@example.com\r\n" +
+		"Subject: Attachments\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n" +
+		"--inner\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain body\r\n" +
+		"--inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>HTML <img src=\"cid:logo\"></p>\r\n" +
+		"--inner--\r\n" +
+		"--outer\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(imageData) + "\r\n" +
+		"--outer\r\nContent-Type: application/pdf; name=report.pdf\r\nContent-Disposition: attachment; filename=report.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(documentData) + "\r\n" +
+		"--outer--\r\n")
+
+	parsed, err := ParseMessage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Text != "Plain body" || parsed.HTML == "" {
+		t.Fatalf("unexpected bodies: text=%q html=%q", parsed.Text, parsed.HTML)
+	}
+	if len(parsed.Attachments) != 2 {
+		t.Fatalf("attachments = %d, want 2", len(parsed.Attachments))
+	}
+	if parsed.Attachments[0].ContentID != "logo" || !parsed.Attachments[0].Inline || !bytes.Equal(parsed.Attachments[0].Data, imageData) {
+		t.Fatalf("unexpected inline image: %+v", parsed.Attachments[0])
+	}
+	if parsed.Attachments[1].Filename != "report.pdf" || !bytes.Equal(parsed.Attachments[1].Data, documentData) {
+		t.Fatalf("unexpected document: %+v", parsed.Attachments[1])
+	}
+}

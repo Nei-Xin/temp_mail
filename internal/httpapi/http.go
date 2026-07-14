@@ -10,8 +10,11 @@ import (
 	"mime"
 	"net/http"
 	stdmail "net/mail"
+	"regexp"
+	"strconv"
 	"strings"
 
+	"temp_mail/internal/mailutil"
 	"temp_mail/internal/smtpclient"
 	"temp_mail/internal/storage"
 )
@@ -56,6 +59,29 @@ func NewMux(store storage.Store, domain string, smtpClient *smtpclient.Client) h
 		id := parts[1]
 		msg, ok := store.Get(local, id)
 		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if len(parts) == 4 && parts[2] == "attachments" {
+			index, err := strconv.Atoi(parts[3])
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			parsed, err := mailutil.ParseMessage(msg.Raw)
+			if err != nil || index < 0 || index >= len(parsed.Attachments) {
+				http.NotFound(w, r)
+				return
+			}
+			attachment := parsed.Attachments[index]
+			w.Header().Set("Content-Type", attachment.ContentType)
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": attachment.Filename}))
+			w.Header().Set("Content-Length", strconv.Itoa(len(attachment.Data)))
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			_, _ = w.Write(attachment.Data)
+			return
+		}
+		if len(parts) > 2 {
 			http.NotFound(w, r)
 			return
 		}
@@ -235,34 +261,125 @@ func sanitizeLocal(s string) string {
 }
 
 func renderMessageDetailPage(msg storage.Message, local, domain string) string {
-	// Parse email content from raw bytes
-	htmlContent, textContent, _ := parseEmailContent(msg.Raw)
-
-	// Choose which content to display
-	bodyHTML := ""
-	if htmlContent != "" {
-		// 为HTML内容注入暗色主题样式
-		styledHTML := injectDarkThemeStyles(htmlContent)
-		bodyHTML = fmt.Sprintf(`<iframe id="html-frame" srcdoc="%s" sandbox="allow-same-origin"></iframe>`, escapeHTMLAttr(styledHTML))
-	} else if textContent != "" {
-		bodyHTML = fmt.Sprintf(`<pre class="text-content">%s</pre>`, escapeHTML(textContent))
-	} else {
-		bodyHTML = `<div class="no-content">无邮件正文</div>`
+	parsed, parseErr := mailutil.ParseMessage(msg.Raw)
+	htmlContent, textContent, headers := parsed.HTML, parsed.Text, parsed.Headers
+	if parseErr != nil {
+		htmlContent, textContent, headers = parseEmailContent(msg.Raw)
+	}
+	if textContent == "" {
+		textContent = msg.Text
+	}
+	subject := msg.Subject
+	if subject == "" {
+		subject = "(无主题)"
+	}
+	from := msg.From
+	if from == "" {
+		from = headers["From"]
+	}
+	to := headers["To"]
+	if to == "" {
+		to = msg.Address
 	}
 
-	timeStr := msg.CreatedAt.Format("2006-01-02 15:04:05")
+	activeView := "raw"
+	if textContent != "" {
+		activeView = "text"
+	}
+	if htmlContent != "" {
+		activeView = "html"
+	}
 
-	return fmt.Sprintf(messageDetailTemplate,
-		escapeHTML(msg.Subject),
-		local,
-		escapeHTML(msg.Subject),
-		escapeHTML(msg.From),
-		timeStr,
-		bodyHTML,
-		local,
-		msg.ID,
-		local,
-	)
+	var tabs strings.Builder
+	var views strings.Builder
+	addTab := func(name, label string) {
+		active := ""
+		if activeView == name {
+			active = " active"
+		}
+		fmt.Fprintf(&tabs, `<button type="button" class="view-tab%s" data-view="%s" onclick="switchView('%s')">%s</button>`, active, name, name, label)
+	}
+	if htmlContent != "" {
+		addTab("html", "HTML 正文")
+		htmlContent = embedCIDImages(htmlContent, parsed.Attachments)
+		styledHTML := injectDarkThemeStyles(htmlContent)
+		active := ""
+		if activeView == "html" {
+			active = " active"
+		}
+		fmt.Fprintf(&views, `<section id="view-html" class="message-view%s"><iframe id="html-frame" title="HTML 邮件正文" srcdoc="%s" sandbox=""></iframe></section>`, active, escapeHTMLAttr(styledHTML))
+	}
+	if textContent != "" {
+		addTab("text", "纯文本")
+		active := ""
+		if activeView == "text" {
+			active = " active"
+		}
+		fmt.Fprintf(&views, `<section id="view-text" class="message-view%s"><pre id="plain-content" class="text-content">%s</pre></section>`, active, escapeHTML(textContent))
+	}
+	addTab("raw", "原始邮件")
+	rawActive := ""
+	if activeView == "raw" {
+		rawActive = " active"
+	}
+	rawURL := fmt.Sprintf("/api/messages/%s/%s?format=raw", local, msg.ID)
+	fmt.Fprintf(&views, `<section id="view-raw" class="message-view%s"><pre id="raw-content" class="text-content raw-content" data-url="%s">切换到此标签后加载原始邮件…</pre></section>`, rawActive, escapeHTMLAttr(rawURL))
+
+	verification := ""
+	if code := mailutil.FindVerificationCode(subject, textContent); code != "" {
+		verification = fmt.Sprintf(`<button type="button" class="code-chip" onclick="copyElement('verification-code')"><span>验证码</span><strong id="verification-code">%s</strong><small>点击复制</small></button>`, escapeHTML(code))
+	}
+
+	attachmentsHTML := ""
+	if len(parsed.Attachments) > 0 {
+		var attachmentItems strings.Builder
+		for index, attachment := range parsed.Attachments {
+			kind := "附件"
+			if strings.HasPrefix(attachment.ContentType, "image/") {
+				kind = "图片"
+			}
+			url := fmt.Sprintf("/api/messages/%s/%s/attachments/%d", local, msg.ID, index)
+			fmt.Fprintf(&attachmentItems, `<a class="attachment-item" href="%s" download><span class="attachment-icon">📎</span><span class="attachment-info"><strong>%s</strong><small>%s · %s</small></span><span class="attachment-download">下载</span></a>`, escapeHTMLAttr(url), escapeHTML(attachment.Filename), kind, formatFileSize(len(attachment.Data)))
+		}
+		attachmentsHTML = fmt.Sprintf(`<section class="attachments"><div class="attachments-title"><strong>附件</strong><span>%d 个</span></div><div class="attachment-list">%s</div></section>`, len(parsed.Attachments), attachmentItems.String())
+	}
+
+	return strings.NewReplacer(
+		"{{TITLE}}", escapeHTML(subject),
+		"{{LOCAL}}", escapeHTMLAttr(local),
+		"{{SUBJECT}}", escapeHTML(subject),
+		"{{FROM}}", escapeHTML(from),
+		"{{TO}}", escapeHTML(to),
+		"{{TIME}}", msg.CreatedAt.Format("2006-01-02 15:04:05"),
+		"{{VERIFICATION}}", verification,
+		"{{ATTACHMENTS}}", attachmentsHTML,
+		"{{TABS}}", tabs.String(),
+		"{{VIEWS}}", views.String(),
+		"{{RAW_URL}}", escapeHTMLAttr(rawURL),
+	).Replace(messageDetailTemplate)
+}
+
+func embedCIDImages(htmlContent string, attachments []mailutil.Attachment) string {
+	for _, attachment := range attachments {
+		if attachment.ContentID == "" || !strings.HasPrefix(attachment.ContentType, "image/") || len(attachment.Data) > 5*1024*1024 {
+			continue
+		}
+		dataURI := "data:" + attachment.ContentType + ";base64," + base64.StdEncoding.EncodeToString(attachment.Data)
+		pattern := regexp.MustCompile(`(?i)cid:` + regexp.QuoteMeta(attachment.ContentID))
+		htmlContent = pattern.ReplaceAllString(htmlContent, dataURI)
+	}
+	return htmlContent
+}
+
+func formatFileSize(size int) string {
+	const unit = 1024
+	if size < unit {
+		return fmt.Sprintf("%d B", size)
+	}
+	if size < unit*unit {
+		return fmt.Sprintf("%.1f KB", float64(size)/unit)
+	}
+	return fmt.Sprintf("%.1f MB", float64(size)/(unit*unit))
 }
 
 func parseEmailContent(raw []byte) (htmlContent, textContent string, headers map[string]string) {
@@ -441,7 +558,8 @@ func escapeHTMLAttr(s string) string {
 
 // injectDarkThemeStyles 为HTML邮件内容注入暗色主题样式
 func injectDarkThemeStyles(htmlContent string) string {
-	darkThemeCSS := `<style>
+	darkThemeCSS := `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:">
+	<style>
 		body {
 			background-color: rgba(5, 20, 5, 0.95) !important;
 			color: #c0d0c0 !important;
@@ -483,6 +601,9 @@ func injectDarkThemeStyles(htmlContent string) string {
 		img {
 			filter: brightness(0.9) contrast(1.1) !important;
 			border: 1px solid rgba(57, 255, 20, 0.2) !important;
+		}
+		img[src^="http://"], img[src^="https://"], img[src^="//"] {
+			display: none !important;
 		}
 	</style>`
 
@@ -1107,7 +1228,7 @@ const indexHTML = `<!doctype html>
 </body>
 </html>`
 
-const messageDetailTemplate = `<!doctype html>
+const legacyMessageDetailTemplate = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -1272,5 +1393,247 @@ const messageDetailTemplate = `<!doctype html>
       </div>
     </div>
   </div>
+</body>
+</html>`
+
+const messageDetailTemplate = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}} - 邮件详情</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <style>
+    :root {
+      --green: #39ff14;
+      --green-soft: rgba(57, 255, 20, .14);
+      --green-border: rgba(57, 255, 20, .28);
+      --bg: #010401;
+      --panel: rgba(5, 18, 8, .94);
+      --panel-strong: #071108;
+      --text: #edf7ed;
+      --muted: #88a58a;
+      --danger: #ffcf4a;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      min-height: 100vh;
+      padding: 24px;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 50% -10%, rgba(57, 255, 20, .12), transparent 38%),
+        linear-gradient(180deg, #030803, var(--bg));
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+    button, a { font: inherit; }
+    .shell { width: min(1040px, 100%); margin: 0 auto; }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 14px;
+    }
+    .back-link, .status { color: var(--green); text-decoration: none; }
+    .back-link { font-weight: 700; letter-spacing: .04em; }
+    .status { color: var(--muted); font-size: 12px; }
+    .reader {
+      min-height: calc(100vh - 86px);
+      display: grid;
+      grid-template-rows: auto auto minmax(420px, 1fr) auto;
+      overflow: hidden;
+      background: var(--panel);
+      border: 1px solid var(--green-border);
+      border-radius: 14px;
+      box-shadow: 0 24px 80px rgba(0, 0, 0, .45), inset 0 1px rgba(255,255,255,.03);
+    }
+    .mail-header { padding: 24px 26px 20px; background: linear-gradient(135deg, var(--green-soft), transparent 58%); }
+    .subject { margin: 0 0 18px; font: 700 clamp(20px, 3vw, 30px)/1.3 system-ui, sans-serif; overflow-wrap: anywhere; }
+    .meta-grid { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
+    .meta-label { color: var(--green); text-transform: uppercase; letter-spacing: .08em; }
+    .meta-value { color: #c7d7c8; overflow-wrap: anywhere; }
+    .header-tools { display: flex; align-items: stretch; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+    .tool-btn, .code-chip {
+      border: 1px solid var(--green-border);
+      border-radius: 9px;
+      background: rgba(0, 0, 0, .24);
+      color: var(--green);
+      cursor: pointer;
+    }
+    .tool-btn { padding: 9px 12px; }
+    .tool-btn:hover, .code-chip:hover { background: var(--green-soft); border-color: var(--green); }
+    .code-chip { display: grid; grid-template-columns: auto auto auto; align-items: center; gap: 12px; padding: 7px 12px; }
+    .code-chip span, .code-chip small { color: var(--muted); font-size: 11px; }
+    .code-chip strong { color: var(--danger); font-size: 20px; letter-spacing: .18em; }
+    .attachments { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--green-border); }
+    .attachments-title { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; font-size: 12px; }
+    .attachments-title span { color: var(--muted); }
+    .attachment-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+    .attachment-item {
+      display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+      padding: 10px 12px; border: 1px solid var(--green-border); border-radius: 8px;
+      color: var(--text); background: rgba(0,0,0,.2); text-decoration: none;
+    }
+    .attachment-item:hover { border-color: var(--green); background: var(--green-soft); }
+    .attachment-icon { font-size: 18px; }
+    .attachment-info { display: grid; gap: 3px; min-width: 0; }
+    .attachment-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+    .attachment-info small { color: var(--muted); }
+    .attachment-download { color: var(--green); font-size: 11px; }
+    .view-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 9px 12px;
+      overflow-x: auto;
+      background: rgba(0, 0, 0, .28);
+      border-top: 1px solid var(--green-border);
+      border-bottom: 1px solid var(--green-border);
+    }
+    .view-tab {
+      flex: 0 0 auto;
+      padding: 9px 14px;
+      border: 0;
+      border-radius: 7px;
+      color: var(--muted);
+      background: transparent;
+      cursor: pointer;
+    }
+    .view-tab:hover { color: var(--text); }
+    .view-tab.active { color: #031003; background: var(--green); font-weight: 700; }
+    .content { position: relative; min-height: 420px; background: var(--panel-strong); }
+    .message-view { display: none; position: absolute; inset: 0; }
+    .message-view.active { display: block; }
+    #html-frame { width: 100%; height: 100%; border: 0; background: #071108; }
+    .text-content {
+      width: 100%; height: 100%; margin: 0; padding: 24px 28px; overflow: auto;
+      color: #d7e4d8; background: transparent; white-space: pre-wrap; overflow-wrap: anywhere;
+      font: 14px/1.75 "SFMono-Regular", Consolas, monospace;
+    }
+    .raw-content { color: #a9bdaa; font-size: 12px; }
+    .actions {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+      padding: 12px 16px; border-top: 1px solid var(--green-border); background: rgba(0,0,0,.25);
+    }
+    .action-group { display: flex; flex-wrap: wrap; gap: 8px; }
+    .action-link {
+      display: inline-flex; align-items: center; justify-content: center; padding: 10px 14px;
+      border: 1px solid var(--green-border); border-radius: 8px; color: var(--green); text-decoration: none;
+    }
+    .action-link.primary { color: #031003; background: var(--green); border-color: var(--green); font-weight: 700; }
+    .toast {
+      position: fixed; left: 50%; bottom: 24px; z-index: 20; transform: translate(-50%, 20px);
+      padding: 10px 16px; border: 1px solid var(--green); border-radius: 8px;
+      color: var(--green); background: #071108; opacity: 0; pointer-events: none; transition: .2s;
+    }
+    .toast.show { opacity: 1; transform: translate(-50%, 0); }
+    @media (max-width: 640px) {
+      body { padding: 0; }
+      .topbar { padding: 12px 14px; margin: 0; }
+      .status { display: none; }
+      .reader { min-height: calc(100vh - 48px); border-width: 1px 0 0; border-radius: 0; grid-template-rows: auto auto minmax(360px, 1fr) auto; }
+      .mail-header { padding: 18px 16px 14px; }
+      .subject { margin-bottom: 14px; }
+      .meta-grid { grid-template-columns: 58px minmax(0, 1fr); font-size: 12px; }
+      .header-tools { margin-top: 14px; }
+      .code-chip { width: 100%; grid-template-columns: auto 1fr auto; }
+      .content { min-height: 360px; }
+      .text-content { padding: 18px 16px; font-size: 13px; }
+      .actions { position: sticky; bottom: 0; }
+      .actions > span { display: none; }
+      .action-group { width: 100%; }
+      .action-link { flex: 1; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <nav class="topbar">
+      <a class="back-link" href="/?mailbox={{LOCAL}}">← 返回收件箱</a>
+      <span class="status">SECURE MAIL VIEWER</span>
+    </nav>
+
+    <article class="reader">
+      <header class="mail-header">
+        <h1 class="subject">{{SUBJECT}}</h1>
+        <div class="meta-grid">
+          <span class="meta-label">发件人</span><span id="from-value" class="meta-value">{{FROM}}</span>
+          <span class="meta-label">收件人</span><span id="to-value" class="meta-value">{{TO}}</span>
+          <span class="meta-label">时间</span><time class="meta-value">{{TIME}}</time>
+        </div>
+        <div class="header-tools">
+          {{VERIFICATION}}
+          <button type="button" class="tool-btn" onclick="copyElement('from-value')">复制发件人</button>
+          <button type="button" class="tool-btn" onclick="copyElement('to-value')">复制收件人</button>
+        </div>
+        {{ATTACHMENTS}}
+      </header>
+
+      <div class="view-tabs" role="tablist">{{TABS}}</div>
+      <div class="content">{{VIEWS}}</div>
+
+      <footer class="actions">
+        <span>外部图片已阻止，以保护隐私</span>
+        <div class="action-group">
+          <a class="action-link" href="{{RAW_URL}}" download="message.eml">下载 EML</a>
+          <a class="action-link primary" href="/?mailbox={{LOCAL}}">返回收件箱</a>
+        </div>
+      </footer>
+    </article>
+  </main>
+  <div id="toast" class="toast" role="status"></div>
+  <script>
+    let rawLoaded = false;
+
+    async function switchView(name) {
+      document.querySelectorAll('.view-tab').forEach(function(tab) {
+        tab.classList.toggle('active', tab.dataset.view === name);
+      });
+      document.querySelectorAll('.message-view').forEach(function(view) {
+        view.classList.toggle('active', view.id === 'view-' + name);
+      });
+      if (name === 'raw' && !rawLoaded) {
+        const target = document.getElementById('raw-content');
+        target.textContent = '正在加载原始邮件…';
+        try {
+          const response = await fetch(target.dataset.url);
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          target.textContent = await response.text();
+          rawLoaded = true;
+        } catch (error) {
+          target.textContent = '原始邮件加载失败：' + error.message;
+        }
+      }
+    }
+
+    async function copyElement(id) {
+      const element = document.getElementById(id);
+      if (!element) return;
+      const value = element.textContent.trim();
+      try {
+        await navigator.clipboard.writeText(value);
+        showToast('已复制：' + value);
+      } catch (_) {
+        const area = document.createElement('textarea');
+        area.value = value;
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        area.remove();
+        showToast('已复制：' + value);
+      }
+    }
+
+    function showToast(message) {
+      const toast = document.getElementById('toast');
+      toast.textContent = message;
+      toast.classList.add('show');
+      setTimeout(function() { toast.classList.remove('show'); }, 1800);
+    }
+
+    if (document.querySelector('.view-tab.active')?.dataset.view === 'raw') {
+      switchView('raw');
+    }
+  </script>
 </body>
 </html>`
