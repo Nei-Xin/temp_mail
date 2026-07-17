@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,7 @@ func TestRenderMessageDetailPage(t *testing.T) {
 		"HTML 正文", "纯文本", "原始邮件", "复制发件人", "返回收件箱",
 		`id="verification-code">123456`, `sandbox=""`, "default-src &#39;none&#39;",
 		`data-url="/api/messages/inbox/message-id?format=raw"`,
+		`role="tab"`, `aria-selected="true"`, `role="tabpanel"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("rendered page does not contain %q", want)
@@ -42,6 +44,50 @@ func TestRenderMessageDetailPage(t *testing.T) {
 	}
 	if strings.Contains(page, `sandbox="allow-same-origin"`) {
 		t.Fatal("HTML email iframe must not use allow-same-origin")
+	}
+}
+
+func TestIndexPageFrontendAccessibilityAndResilience(t *testing.T) {
+	for _, want := range []string{
+		`content="width=device-width, initial-scale=1"`,
+		`@media (prefers-reduced-motion: reduce)`,
+		`role="tablist"`, `role="tabpanel"`, `aria-live="polite"`,
+		`async function requestJSON`, `document.hidden`, `setTimeout(async function poll()`,
+		`item.href = '/view/'`, `type="email" multiple required`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("index page does not contain %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`maximum-scale=1`, `user-scalable=no`, `event.target.classList.add`,
+		`pollInterval = setInterval`, `input, textarea { text-transform: lowercase`,
+	} {
+		if strings.Contains(indexHTML, unwanted) {
+			t.Errorf("index page still contains %q", unwanted)
+		}
+	}
+}
+
+func TestAddressAPIIncludesSecondPrecisionTTL(t *testing.T) {
+	store := storage.NewMemoryStore(30 * time.Second)
+	defer store.Close()
+	handler := NewMux(store, "example.com", smtpclient.NewClient("example.com"))
+	req := httptest.NewRequest(http.MethodPost, "/api/address?local=inbox", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	var response struct {
+		TTL        int `json:"ttl"`
+		TTLSeconds int `json:"ttlSeconds"`
+	}
+	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.TTL != 0 || response.TTLSeconds != 30 {
+		t.Fatalf("TTL response = %+v", response)
 	}
 }
 

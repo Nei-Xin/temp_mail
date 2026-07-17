@@ -33,9 +33,10 @@ func NewMux(store storage.Store, domain string, smtpClient *smtpclient.Client) h
 			local = sanitizeLocal(local)
 			created := store.CreateAddress(local)
 			writeJSON(w, map[string]interface{}{
-				"address": fmt.Sprintf("%s@%s", created, domain),
-				"local":   created,
-				"ttl":     int(store.TTL().Minutes()),
+				"address":    fmt.Sprintf("%s@%s", created, domain),
+				"local":      created,
+				"ttl":        int(store.TTL().Minutes()),
+				"ttlSeconds": int(store.TTL().Seconds()),
 			})
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -297,7 +298,12 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		if activeView == name {
 			active = " active"
 		}
-		fmt.Fprintf(&tabs, `<button type="button" class="view-tab%s" data-view="%s" onclick="switchView('%s')">%s</button>`, active, name, name, label)
+		selected := active != ""
+		tabIndex := "-1"
+		if selected {
+			tabIndex = "0"
+		}
+		fmt.Fprintf(&tabs, `<button type="button" id="tab-%s" role="tab" aria-selected="%t" aria-controls="view-%s" tabindex="%s" class="view-tab%s" data-view="%s" onclick="switchView('%s')">%s</button>`, name, selected, name, tabIndex, active, name, name, label)
 	}
 	if htmlContent != "" {
 		addTab("html", "HTML 正文")
@@ -307,7 +313,7 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		if activeView == "html" {
 			active = " active"
 		}
-		fmt.Fprintf(&views, `<section id="view-html" class="message-view%s"><iframe id="html-frame" title="HTML 邮件正文" srcdoc="%s" sandbox=""></iframe></section>`, active, escapeHTMLAttr(styledHTML))
+		fmt.Fprintf(&views, `<section id="view-html" role="tabpanel" aria-labelledby="tab-html" aria-hidden="%t" class="message-view%s"><iframe id="html-frame" title="HTML 邮件正文" srcdoc="%s" sandbox=""></iframe></section>`, active == "", active, escapeHTMLAttr(styledHTML))
 	}
 	if textContent != "" {
 		addTab("text", "纯文本")
@@ -315,7 +321,7 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		if activeView == "text" {
 			active = " active"
 		}
-		fmt.Fprintf(&views, `<section id="view-text" class="message-view%s"><pre id="plain-content" class="text-content">%s</pre></section>`, active, escapeHTML(textContent))
+		fmt.Fprintf(&views, `<section id="view-text" role="tabpanel" aria-labelledby="tab-text" aria-hidden="%t" class="message-view%s"><pre id="plain-content" class="text-content">%s</pre></section>`, active == "", active, escapeHTML(textContent))
 	}
 	addTab("raw", "原始邮件")
 	rawActive := ""
@@ -323,7 +329,7 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		rawActive = " active"
 	}
 	rawURL := fmt.Sprintf("/api/messages/%s/%s?format=raw", local, msg.ID)
-	fmt.Fprintf(&views, `<section id="view-raw" class="message-view%s"><pre id="raw-content" class="text-content raw-content" data-url="%s">切换到此标签后加载原始邮件…</pre></section>`, rawActive, escapeHTMLAttr(rawURL))
+	fmt.Fprintf(&views, `<section id="view-raw" role="tabpanel" aria-labelledby="tab-raw" aria-hidden="%t" class="message-view%s"><pre id="raw-content" class="text-content raw-content" data-url="%s">切换到此标签后加载原始邮件…</pre></section>`, rawActive == "", rawActive, escapeHTMLAttr(rawURL))
 
 	verification := ""
 	if code := mailutil.FindVerificationCode(subject, textContent); code != "" {
@@ -624,7 +630,7 @@ const indexHTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AlienMail | Interstellar Uplink</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -650,6 +656,10 @@ const indexHTML = `<!doctype html>
     ::-webkit-scrollbar-thumb:hover { background: var(--alien-green); }
 
     * { margin: 0; padding: 0; box-sizing: border-box; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
     
     body {
       font-family: 'Share Tech Mono', monospace; /* 科技感字体 */
@@ -814,8 +824,8 @@ const indexHTML = `<!doctype html>
       color: var(--alien-green); 
       font-family: 'JetBrains Mono', monospace;
       transition: all 0.3s ease;
-      text-transform: lowercase;
     }
+    #local { text-transform: lowercase; }
     input:focus, textarea:focus {
       outline: none; border-color: var(--alien-green);
       box-shadow: 0 0 15px var(--alien-dim);
@@ -838,6 +848,10 @@ const indexHTML = `<!doctype html>
       background: var(--alien-green);
       color: black;
       box-shadow: 0 0 20px var(--alien-green);
+    }
+    .btn:focus-visible, .tab:focus-visible, .message-item:focus-visible {
+      outline: 2px solid #fff;
+      outline-offset: 3px;
     }
     
     .address-display {
@@ -895,6 +909,7 @@ const indexHTML = `<!doctype html>
       background: rgba(0, 20, 0, 0.3); padding: 1rem;
       border-left: 2px solid var(--text-muted);
       transition: all 0.2s ease; cursor: pointer;
+      display: block; color: inherit; text-decoration: none;
     }
     .message-item:hover { 
       background: rgba(57, 255, 20, 0.05); 
@@ -948,14 +963,55 @@ const indexHTML = `<!doctype html>
       .btn-copy { width: 100%; }
       .create-section { flex-direction: column; }
       .input-wrapper { min-width: 100%; }
+      .compose-actions { flex-direction: column; }
+      .compose-actions .btn { width: 100%; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        scroll-behavior: auto !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
     }
   </style>
   <script>
     let currentLocal = '';
-    let currentDomain = '';
-    let pollInterval = null;
-    let messageTTL = 30;
+    let pollTimer = null;
+    let pollFailures = 0;
+    let messagesLoading = false;
     let lastMessageIds = [];
+
+    async function requestJSON(url, options = {}) {
+      const response = await fetch(url, options);
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (_) {
+        payload = null;
+      }
+      if (!response.ok) {
+        throw new Error(payload && payload.error ? payload.error : '请求失败（HTTP ' + response.status + '）');
+      }
+      return payload;
+    }
+
+    function formatTTL(seconds) {
+      if (seconds < 60) return seconds + ' 秒';
+      if (seconds % 3600 === 0) return (seconds / 3600) + ' 小时';
+      return Math.ceil(seconds / 60) + ' 分钟';
+    }
+
+    function applyAddress(address) {
+      currentLocal = address.local;
+      document.getElementById('addr').textContent = address.address;
+      document.getElementById('copy-section').style.display = 'block';
+      document.getElementById('ttl-info').style.display = 'block';
+      const ttlSeconds = address.ttlSeconds ?? ((address.ttl ?? 30) * 60);
+      document.getElementById('ttl-value').textContent = formatTTL(ttlSeconds);
+      document.getElementById('send-from').value = address.address;
+    }
     
     async function createAddr() {
       const input = document.getElementById('local');
@@ -968,42 +1024,28 @@ const indexHTML = `<!doctype html>
       btn.innerHTML = '<span class="loading"></span>';
       
       try {
-        const r = await fetch('/api/address?local=' + encodeURIComponent(desired), {method: 'POST'});
-        const j = await r.json();
-        currentLocal = j.local;
-        currentDomain = j.address.split('@')[1];
-        messageTTL = j.ttl || 30;
-        document.getElementById('addr').textContent = j.address;
-        document.getElementById('copy-section').style.display = 'block';
-        document.getElementById('ttl-info').style.display = 'block';
-        document.getElementById('ttl-minutes').textContent = messageTTL;
-        const sendFromInput = document.getElementById('send-from');
-        if (sendFromInput) {
-          sendFromInput.value = j.address;
-          sendFromInput.style.opacity = '1';
-          sendFromInput.placeholder = '';
-          console.log('Set send-from to:', j.address, 'Element:', sendFromInput);
-        } else {
-          console.error('send-from element not found!');
-        }
-        loadMsgs();
+        const address = await requestJSON('/api/address?local=' + encodeURIComponent(desired), {method: 'POST'});
+        applyAddress(address);
+        await loadMsgs();
         startPolling();
-        showToast('>>> LINK ESTABLISHED');
+        showToast('邮箱已创建');
       } catch (e) { 
         console.error('Create address error:', e);
-        showToast('CONNECTION ERROR', 'error'); 
+        showToast(e.message || '创建邮箱失败', 'error');
       } 
       finally { btn.disabled = false; btn.textContent = originalBtnText; }
     }
     
     async function loadMsgs() {
-      if (!currentLocal) return;
+      if (!currentLocal || messagesLoading) return;
+      messagesLoading = true;
       try {
-        const r = await fetch('/api/messages/' + currentLocal);
-        const msgs = await r.json() || [];
+        const msgs = await requestJSON('/api/messages/' + encodeURIComponent(currentLocal)) || [];
+        if (!Array.isArray(msgs)) throw new Error('邮件列表格式无效');
+        pollFailures = 0;
         document.getElementById('inbox-badge').textContent = msgs.length;
         if (msgs.length === 0) {
-          document.getElementById('messages-container').innerHTML = '<div class="empty-state"><div class="empty-state-icon">👾</div><h3>SILENCE</h3><p>Scanning void for data...</p></div>';
+          document.getElementById('messages-container').innerHTML = '<div class="empty-state"><div class="empty-state-icon">👾</div><h3>暂无邮件</h3><p>新邮件到达后会自动显示在这里。</p></div>';
           lastMessageIds = [];
           return;
         }
@@ -1012,63 +1054,112 @@ const indexHTML = `<!doctype html>
           renderMessages(msgs);
           lastMessageIds = currentIds;
         } else { updateTimers(msgs); }
-      } catch (e) { console.error(e); }
+      } catch (e) {
+        pollFailures = Math.min(pollFailures + 1, 4);
+        console.error(e);
+        if (pollFailures === 1) showToast('收件箱刷新失败，将自动重试', 'error');
+      } finally {
+        messagesLoading = false;
+      }
     }
     
     function renderMessages(msgs) {
       const container = document.getElementById('messages-container');
       container.innerHTML = '';
       for (const m of msgs) {
-        const div = document.createElement('div');
-        div.className = 'message-item';
-        div.setAttribute('data-msg-id', m.id);
-        div.onclick = function() { window.location.href = '/view/' + currentLocal + '/' + m.id; };
-        const now = new Date();
-        const minutesLeft = Math.max(0, Math.floor((new Date(m.expiresAt) - now) / 60000));
-        div.innerHTML = 
+        const item = document.createElement('a');
+        item.className = 'message-item';
+        item.setAttribute('data-msg-id', m.id);
+        item.href = '/view/' + encodeURIComponent(currentLocal) + '/' + encodeURIComponent(m.id);
+        const remaining = formatRemaining(m.expiresAt);
+        item.innerHTML =
           '<div class="message-header">' +
             '<div class="message-from">' + escapeHtml(m.from || 'UNKNOWN ENTITY') + '</div>' +
             '<div class="message-time">' + new Date(m.createdAt).toLocaleTimeString() + '</div>' +
           '</div>' +
           '<div class="message-subject">' + escapeHtml(m.subject || 'ENCRYPTED') + '</div>' +
           '<div class="message-snippet">' + escapeHtml(m.snippet || '') + '</div>' + 
-          (minutesLeft > 0 ? '<div style="margin-top:0.5rem;font-size:0.65rem;color:#ff3333;text-align:right;" class="expiry-timer" data-expires="'+m.expiresAt+'">SELF-DESTRUCT IN ' + minutesLeft + ' MIN</div>' : '');
-        container.appendChild(div);
+          '<div style="margin-top:0.5rem;font-size:0.65rem;color:#ff7777;text-align:right;" class="expiry-timer" data-expires="'+escapeHtml(m.expiresAt)+'">' + remaining + '</div>';
+        container.appendChild(item);
       }
     }
 
+    function formatRemaining(expiresAt) {
+      const seconds = Math.max(0, Math.ceil((new Date(expiresAt) - new Date()) / 1000));
+      if (seconds === 0) return '即将销毁';
+      if (seconds < 60) return seconds + ' 秒后销毁';
+      return Math.ceil(seconds / 60) + ' 分钟后销毁';
+    }
+
     function updateTimers(msgs) {
-        const now = new Date();
         msgs.forEach(m => {
             const el = document.querySelector('[data-msg-id="' + m.id + '"] .expiry-timer');
             if (el) {
-                const left = Math.max(0, Math.floor((new Date(m.expiresAt) - now) / 60000));
-                el.textContent = 'SELF-DESTRUCT IN ' + left + ' MIN';
+                el.textContent = formatRemaining(m.expiresAt);
             }
         });
     }
     
-    function copyAddress() {
+    async function copyText(value) {
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch (_) {
+        const area = document.createElement('textarea');
+        area.value = value;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand('copy');
+        area.remove();
+        if (!copied) throw new Error('copy failed');
+      }
+    }
+
+    async function copyAddress() {
       const addr = document.getElementById('addr').textContent;
-      navigator.clipboard.writeText(addr).then(() => showToast('>>> COPIED TO CLIPBOARD')).catch(() => showToast('COPY FAILED', 'error'));
+      try {
+        await copyText(addr);
+        showToast('邮箱地址已复制');
+      } catch (_) {
+        showToast('复制失败，请手动选择地址', 'error');
+      }
+    }
+
+    function handleTabKey(event) {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = Array.from(document.querySelectorAll('.tab'));
+      const current = tabs.indexOf(document.activeElement);
+      let next = current;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = tabs.length - 1;
+      if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+      if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+      const tab = tabs[next];
+      switchTab(tab.dataset.tab);
+      tab.focus();
     }
     
     function switchTab(tabName) {
-      document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active'));
-      event.target.classList.add('active');
-      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(tab => {
+        const active = tab.dataset.tab === tabName;
+        tab.classList.toggle('active', active);
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+      });
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === tabName + '-tab'));
       
       const body = document.body;
       const container = document.querySelector('.container');
       const contentCard = document.querySelector('.content-card');
 
       if (tabName === 'inbox') {
-        document.getElementById('inbox-tab').classList.add('active');
         body.classList.remove('scroll-mode');
         container.classList.remove('scroll-mode');
         contentCard.classList.remove('auto-height');
       } else {
-        document.getElementById('compose-tab').classList.add('active');
         body.classList.add('scroll-mode');
         container.classList.add('scroll-mode');
         contentCard.classList.add('auto-height');
@@ -1076,34 +1167,39 @@ const indexHTML = `<!doctype html>
       }
     }
     
-    async function sendEmail() {
-      if (!currentLocal) { showToast('Initialize Uplink First', 'error'); return; }
-      const to = document.getElementById('send-to').value;
-      const subject = document.getElementById('send-subject').value;
-      const body = document.getElementById('send-body').value;
-      if (!to || !subject || !body) { showToast('Input Error: Missing Data', 'error'); return; }
+    async function sendEmail(event) {
+      if (event) event.preventDefault();
+      if (!currentLocal) { showToast('请先创建邮箱', 'error'); return; }
+      const recipients = document.getElementById('send-to').value.split(/[;,]/).map(value => value.trim()).filter(Boolean);
+      const subject = document.getElementById('send-subject').value.trim();
+      const body = document.getElementById('send-body').value.trim();
+      if (!recipients.length || !subject || !body) { showToast('请完整填写收件人、主题和正文', 'error'); return; }
       const btn = document.getElementById('send-btn');
       const originalText = btn.textContent;
-      btn.textContent = 'TRANSMITTING...';
+      btn.disabled = true;
+      btn.textContent = '正在发送…';
       try {
-        const res = await fetch('/api/send', {
+        const json = await requestJSON('/api/send', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ from: currentLocal, to: to.split(','), subject, body }),
+          body: JSON.stringify({ from: currentLocal, to: recipients, subject, body }),
         });
-        const json = await res.json();
-        if (res.ok && json.success) {
-          showToast('>>> SENT SUCCESSFULLY');
+        if (json && json.success) {
+          showToast('邮件发送成功');
           document.getElementById('send-body').value = '';
           document.getElementById('send-subject').value = '';
-        } else { throw new Error(json.error); }
-      } catch (e) { showToast('TRANSMISSION FAILED', 'error'); } 
-      finally { btn.textContent = originalText; }
+        } else { throw new Error('邮件发送失败'); }
+      } catch (e) { showToast(e.message || '邮件发送失败', 'error'); }
+      finally { btn.disabled = false; btn.textContent = originalText; }
     }
     
     function startPolling() {
-      if (pollInterval) clearInterval(pollInterval);
-      pollInterval = setInterval(loadMsgs, 4000);
+      if (pollTimer) clearTimeout(pollTimer);
+      const delay = Math.min(4000 * Math.pow(2, pollFailures), 60000);
+      pollTimer = setTimeout(async function poll() {
+        if (!document.hidden) await loadMsgs();
+        startPolling();
+      }, delay);
     }
     
     function showToast(msg, type='success') {
@@ -1121,18 +1217,11 @@ const indexHTML = `<!doctype html>
         const params = new URLSearchParams(window.location.search);
         if (params.get('mailbox')) {
             const mailbox = params.get('mailbox');
-            currentLocal = mailbox;
             document.getElementById('local').value = mailbox;
             // Try to determine domain - call API to get full address
-            fetch('/api/address?local=' + encodeURIComponent(mailbox), {method: 'POST'})
-                .then(r => r.json())
-                .then(j => {
-                    currentDomain = j.address.split('@')[1];
-                    document.getElementById('addr').textContent = j.address;
-                    document.getElementById('copy-section').style.display = 'block';
-                    document.getElementById('ttl-info').style.display = 'block';
-                    document.getElementById('ttl-minutes').textContent = j.ttl || 30;
-                    document.getElementById('send-from').value = j.address;
+            requestJSON('/api/address?local=' + encodeURIComponent(mailbox), {method: 'POST'})
+                .then(address => {
+                    applyAddress(address);
                     loadMsgs();
                     startPolling();
                 })
@@ -1141,6 +1230,12 @@ const indexHTML = `<!doctype html>
                     showToast('CONNECTION ERROR', 'error');
                 });
         }
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden && currentLocal) {
+            loadMsgs();
+            startPolling();
+          }
+        });
     });
   </script>
 </head>
@@ -1148,83 +1243,84 @@ const indexHTML = `<!doctype html>
   <div class="container">
     <div class="header">
       <h1>ALIEN MAIL</h1>
-      <p>SECURE / ANONYMOUS / EPHEMERAL</p>
+      <p>安全 / 匿名 / 临时</p>
     </div>
     
     <div class="card control-card">
       <div class="create-section">
         <div class="input-wrapper">
-          <input id="local" type="text" placeholder="ENTER ALIAS..." autocomplete="off" onkeyup="if(event.key === 'Enter') createAddr()" />
+          <label class="sr-only" for="local">邮箱别名</label>
+          <input id="local" type="text" placeholder="输入邮箱别名，留空则随机生成" autocomplete="off" onkeyup="if(event.key === 'Enter') createAddr()" />
         </div>
-        <button class="btn" onclick="createAddr()">INITIALIZE</button>
+        <button type="button" class="btn" onclick="createAddr()">创建邮箱</button>
       </div>
       
       <div class="address-display">
         <div class="address-info">
-            <div class="address-label">ACTIVE FREQUENCY</div>
-            <div id="addr" class="address-value empty">WAITING FOR INPUT...</div>
+            <div class="address-label">当前邮箱</div>
+            <div id="addr" class="address-value empty">尚未创建邮箱</div>
         </div>
-        <button id="copy-section" class="btn btn-copy" onclick="copyAddress()" style="display:none;">COPY</button>
+        <button type="button" id="copy-section" class="btn btn-copy" onclick="copyAddress()" style="display:none;">复制地址</button>
       </div>
       
       <div id="ttl-info">
-         ⚠️ WARNING: DATA PURGE IN <strong id="ttl-minutes">30</strong> MIN
+         ⚠️ 邮件将在 <strong id="ttl-value">30 分钟</strong>后自动销毁
       </div>
     </div>
 
     <div class="card content-card">
       <div class="card-header-strip">
-        <div class="tabs">
-          <button class="tab active" onclick="switchTab('inbox')">
-            📥 INBOX <span id="inbox-badge" class="badge" style="margin-left:0.4rem;">0</span>
+        <div class="tabs" role="tablist" aria-label="邮箱功能" onkeydown="handleTabKey(event)">
+          <button type="button" id="inbox-tab-button" class="tab active" role="tab" aria-selected="true" aria-controls="inbox-tab" tabindex="0" data-tab="inbox" onclick="switchTab('inbox')">
+            📥 收件箱 <span id="inbox-badge" class="badge" aria-live="polite" style="margin-left:0.4rem;">0</span>
           </button>
-          <button class="tab" onclick="switchTab('compose')">
-            📤 TRANSMIT
+          <button type="button" id="compose-tab-button" class="tab" role="tab" aria-selected="false" aria-controls="compose-tab" tabindex="-1" data-tab="compose" onclick="switchTab('compose')">
+            📤 写邮件
           </button>
         </div>
       </div>
       
-      <div id="inbox-tab" class="tab-content active">
+      <div id="inbox-tab" class="tab-content active" role="tabpanel" aria-labelledby="inbox-tab-button">
         <div class="scroll-area-internal">
-          <div id="messages-container" class="messages-container">
+          <div id="messages-container" class="messages-container" aria-live="polite">
             <div class="empty-state">
               <div class="empty-state-icon">👾</div>
-              <h3>SYSTEM READY</h3>
-              <p>Scanning for incoming signals...</p>
+              <h3>邮箱已就绪</h3>
+              <p>正在等待新邮件…</p>
             </div>
           </div>
         </div>
       </div>
       
-      <div id="compose-tab" class="tab-content">
+      <div id="compose-tab" class="tab-content" role="tabpanel" aria-labelledby="compose-tab-button">
         <div class="scroll-area-natural">
-          <div class="compose-form">
+          <form class="compose-form" onsubmit="sendEmail(event)">
             <div>
-              <label style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">ORIGIN</label>
-              <input id="send-from" type="text" readonly style="cursor:not-allowed;border-style:dashed;" placeholder="NO UPLINK" />
+              <label for="send-from" style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">发件人</label>
+              <input id="send-from" type="text" readonly style="cursor:not-allowed;border-style:dashed;" placeholder="请先创建邮箱" />
             </div>
             <div>
-              <label style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">TARGET</label>
-              <input id="send-to" type="email" placeholder="RECIPIENT@GALAXY.COM" />
+              <label for="send-to" style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">收件人</label>
+              <input id="send-to" type="email" multiple required placeholder="name@example.com，多个地址用逗号分隔" />
             </div>
             <div>
-              <label style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">SUBJECT</label>
-              <input id="send-subject" type="text" placeholder="HEADER INFO..." />
+              <label for="send-subject" style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">主题</label>
+              <input id="send-subject" type="text" required placeholder="邮件主题" />
             </div>
             <div style="flex:1; display:flex; flex-direction:column;">
-              <label style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">PAYLOAD</label>
-              <textarea id="send-body" class="compose-editor" placeholder="ENTER DATA STREAM..."></textarea>
+              <label for="send-body" style="font-size:0.7rem;color:var(--alien-green);font-weight:700;margin-bottom:0.3rem;display:block;">正文</label>
+              <textarea id="send-body" class="compose-editor" required placeholder="输入邮件正文"></textarea>
             </div>
-            <div style="display:flex; gap:1rem;">
-              <button id="send-btn" class="btn" onclick="sendEmail()" style="flex:2">TRANSMIT DATA</button>
-              <button class="btn" onclick="document.getElementById('send-body').value=''" style="flex:1;border-color:var(--text-muted);color:var(--text-muted);">PURGE</button>
+            <div class="compose-actions" style="display:flex; gap:1rem;">
+              <button type="submit" id="send-btn" class="btn" style="flex:2">发送邮件</button>
+              <button type="button" class="btn" onclick="document.getElementById('send-body').value=''" style="flex:1;border-color:var(--text-muted);color:var(--text-muted);">清空正文</button>
             </div>
-          </div>
+          </form>
         </div>
       </div>
     </div>
   </div>
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>`
 
@@ -1463,6 +1559,10 @@ const messageDetailTemplate = `<!doctype html>
     }
     .tool-btn { padding: 9px 12px; }
     .tool-btn:hover, .code-chip:hover { background: var(--green-soft); border-color: var(--green); }
+    .tool-btn:focus-visible, .code-chip:focus-visible, .view-tab:focus-visible, .action-link:focus-visible, .attachment-item:focus-visible, .back-link:focus-visible {
+      outline: 2px solid #fff;
+      outline-offset: 3px;
+    }
     .code-chip { display: grid; grid-template-columns: auto auto auto; align-items: center; gap: 12px; padding: 7px 12px; }
     .code-chip span, .code-chip small { color: var(--muted); font-size: 11px; }
     .code-chip strong { color: var(--danger); font-size: 20px; letter-spacing: .18em; }
@@ -1544,6 +1644,9 @@ const messageDetailTemplate = `<!doctype html>
       .action-group { width: 100%; }
       .action-link { flex: 1; }
     }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
   </style>
 </head>
 <body>
@@ -1587,10 +1690,15 @@ const messageDetailTemplate = `<!doctype html>
 
     async function switchView(name) {
       document.querySelectorAll('.view-tab').forEach(function(tab) {
-        tab.classList.toggle('active', tab.dataset.view === name);
+        const active = tab.dataset.view === name;
+        tab.classList.toggle('active', active);
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
       });
       document.querySelectorAll('.message-view').forEach(function(view) {
-        view.classList.toggle('active', view.id === 'view-' + name);
+        const active = view.id === 'view-' + name;
+        view.classList.toggle('active', active);
+        view.setAttribute('aria-hidden', String(!active));
       });
       if (name === 'raw' && !rawLoaded) {
         const target = document.getElementById('raw-content');
@@ -1630,6 +1738,20 @@ const messageDetailTemplate = `<!doctype html>
       toast.classList.add('show');
       setTimeout(function() { toast.classList.remove('show'); }, 1800);
     }
+
+    document.querySelector('.view-tabs')?.addEventListener('keydown', function(event) {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = Array.from(document.querySelectorAll('.view-tab'));
+      const current = tabs.indexOf(document.activeElement);
+      let next = current;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = tabs.length - 1;
+      if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+      if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+      switchView(tabs[next].dataset.view);
+      tabs[next].focus();
+    });
 
     if (document.querySelector('.view-tab.active')?.dataset.view === 'raw') {
       switchView('raw');

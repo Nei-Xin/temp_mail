@@ -6,6 +6,14 @@ import (
 	"testing"
 )
 
+func TestParsedMessagePlainTextFallsBackToHTML(t *testing.T) {
+	parsed := ParsedMessage{HTML: `<html><style>.hidden{display:none}</style><body><h1>OwlProxy</h1><p>Your code is <b>123456</b>&nbsp;&amp; valid.</p><script>ignore()</script></body></html>`}
+	want := "OwlProxy\n\nYour code is 123456 & valid."
+	if got := parsed.PlainText(); got != want {
+		t.Fatalf("PlainText() = %q, want %q", got, want)
+	}
+}
+
 func TestParseMessageWithNestedAttachments(t *testing.T) {
 	imageData := []byte{0x89, 0x50, 0x4e, 0x47}
 	documentData := []byte("attachment contents")

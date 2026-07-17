@@ -76,25 +76,36 @@ func (d *Dispatcher) run() {
 }
 
 func (d *Dispatcher) send(ctx context.Context, msg storage.Message) error {
-	payload := struct {
-		ChatID                string `json:"chat_id"`
-		Text                  string `json:"text"`
-		ParseMode             string `json:"parse_mode"`
-		DisableWebPagePreview bool   `json:"disable_web_page_preview"`
-	}{
-		ChatID:                d.chatID,
-		Text:                  formatMessage(msg),
-		ParseMode:             "HTML",
-		DisableWebPagePreview: true,
+	parsed, parseErr := mailutil.ParseMessage(msg.Raw)
+	body := msg.Text
+	if parsedBody := parsed.PlainText(); parsedBody != "" {
+		// MIME parsing handles nested and HTML-only messages more reliably than
+		// the lightweight preview extraction performed while receiving SMTP.
+		body = parsedBody
+	}
+	if body == "" {
+		body = msg.Snippet
 	}
 
-	if err := d.postJSON(ctx, "sendMessage", payload); err != nil {
-		return err
+	for _, text := range formatMessages(msg, body) {
+		payload := struct {
+			ChatID                string `json:"chat_id"`
+			Text                  string `json:"text"`
+			ParseMode             string `json:"parse_mode"`
+			DisableWebPagePreview bool   `json:"disable_web_page_preview"`
+		}{
+			ChatID:                d.chatID,
+			Text:                  text,
+			ParseMode:             "HTML",
+			DisableWebPagePreview: true,
+		}
+		if err := d.postJSON(ctx, "sendMessage", payload); err != nil {
+			return err
+		}
 	}
 
-	parsed, err := mailutil.ParseMessage(msg.Raw)
-	if err != nil && len(msg.Raw) > 0 {
-		log.Printf("telegram attachment parsing failed for message id=%s: %v", msg.ID, err)
+	if parseErr != nil && len(msg.Raw) > 0 {
+		log.Printf("telegram MIME parsing failed for message id=%s: %v", msg.ID, parseErr)
 		return nil
 	}
 	for index, attachment := range parsed.Attachments {
@@ -180,17 +191,20 @@ func (d *Dispatcher) postFile(ctx context.Context, method, field string, attachm
 }
 
 func formatMessage(msg storage.Message) string {
-	subject := truncateRunes(msg.Subject, 300)
-	if subject == "" {
-		subject = "(无主题)"
-	}
 	body := msg.Text
 	if body == "" {
 		body = msg.Snippet
 	}
-	body = truncateRunes(body, 2800)
-	address := truncateRunes(msg.Address, 300)
-	from := truncateRunes(msg.From, 300)
+	return formatMessages(msg, body)[0]
+}
+
+func formatMessages(msg storage.Message, body string) []string {
+	subject := truncateRunes(msg.Subject, 200)
+	if subject == "" {
+		subject = "(无主题)"
+	}
+	address := truncateRunes(msg.Address, 200)
+	from := truncateRunes(msg.From, 200)
 
 	text := fmt.Sprintf(
 		"📬 <b>新邮件到达</b>\n\n"+
@@ -204,10 +218,45 @@ func formatMessage(msg storage.Message) string {
 	if code := mailutil.FindVerificationCode(subject, body); code != "" {
 		text += "\n\n🔐 <b>验证码</b>\n<code>" + html.EscapeString(code) + "</code>"
 	}
-	if body != "" {
-		text += "\n\n📄 <b>正文预览</b>\n<blockquote>" + html.EscapeString(body) + "</blockquote>"
+	if strings.TrimSpace(body) == "" {
+		return []string{text}
 	}
-	return text
+
+	const suffix = "</blockquote>"
+	firstPrefix := "\n\n📄 <b>正文</b>\n<blockquote>"
+	continuationPrefix := "📄 <b>正文（续）</b>\n<blockquote>"
+	result := make([]string, 0, 2)
+	remaining := body
+	for remaining != "" {
+		prefix := continuationPrefix
+		base := ""
+		if len(result) == 0 {
+			prefix = firstPrefix
+			base = text
+		}
+		budget := maxMessageRunes - len([]rune(base+prefix+suffix))
+		chunk, rest := takeEscapedChunk(remaining, budget)
+		result = append(result, base+prefix+html.EscapeString(chunk)+suffix)
+		remaining = rest
+	}
+	return result
+}
+
+// takeEscapedChunk limits the actual HTML payload because characters such as
+// '&' expand when escaped. Repeated calls retain every character in the body.
+func takeEscapedChunk(text string, budget int) (string, string) {
+	runes := []rune(text)
+	used := 0
+	end := 0
+	for end < len(runes) {
+		cost := len([]rune(html.EscapeString(string(runes[end]))))
+		if end > 0 && used+cost > budget {
+			break
+		}
+		used += cost
+		end++
+	}
+	return string(runes[:end]), string(runes[end:])
 }
 
 func truncateRunes(s string, max int) string {

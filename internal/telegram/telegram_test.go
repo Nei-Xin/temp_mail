@@ -57,6 +57,42 @@ func TestSendMessage(t *testing.T) {
 	}
 }
 
+func TestSendIncludesHTMLOnlyBody(t *testing.T) {
+	var texts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		texts = append(texts, payload.Text)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	raw := []byte("From: noreply@notice.owlproxy.com\r\nTo: opp@zzii.de\r\nSubject: OwlProxy\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>OwlProxy</h1><p>Your verification code is <b>654321</b>.</p></body></html>")
+	d := NewDispatcher("test-token", "-100123")
+	d.apiBase = srv.URL
+	d.client = srv.Client()
+	err := d.send(context.Background(), storage.Message{
+		Address: "opp@zzii.de",
+		From:    "noreply@notice.owlproxy.com",
+		Subject: "OwlProxy",
+		Raw:     raw,
+	})
+	d.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(texts, "")
+	for _, want := range []string{"opp@zzii.de", "noreply@notice.owlproxy.com", "OwlProxy", "Your verification code is 654321."} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("forwarded text does not contain %q: %q", want, joined)
+		}
+	}
+}
+
 func TestFormatMessageEscapesHTMLAndHighlightsCode(t *testing.T) {
 	text := formatMessage(storage.Message{
 		Address: "box@example.com",
@@ -110,11 +146,15 @@ func TestSendForwardsPhotoAndDocument(t *testing.T) {
 }
 
 func TestFormatMessageTruncatesByRune(t *testing.T) {
-	text := formatMessage(storage.Message{Text: strings.Repeat("邮", 5000)})
-	if got := len([]rune(text)); got > maxMessageRunes {
-		t.Fatalf("message rune count = %d, exceeds %d", got, maxMessageRunes)
+	body := strings.Repeat("界&", 4500)
+	texts := formatMessages(storage.Message{}, body)
+	for index, text := range texts {
+		if got := len([]rune(text)); got > maxMessageRunes {
+			t.Fatalf("message %d rune count = %d, exceeds %d", index, got, maxMessageRunes)
+		}
 	}
-	if !strings.HasSuffix(text, "</blockquote>") || !strings.Contains(text, "...</blockquote>") {
-		t.Fatal("truncated message should preserve valid HTML tags")
+	joined := strings.Join(texts, "")
+	if strings.Count(joined, "界") != 4500 || strings.Count(joined, "&amp;") != 4500 {
+		t.Fatal("split messages should retain the complete body")
 	}
 }

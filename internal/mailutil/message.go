@@ -4,13 +4,21 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	stdmail "net/mail"
 	"net/textproto"
+	"regexp"
 	"strings"
+)
+
+var (
+	nonContentHTML = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>`)
+	lineBreakHTML  = regexp.MustCompile(`(?i)</?(?:br|p|div|li|tr|h[1-6]|blockquote)\b[^>]*>`)
+	anyHTMLTag     = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
 type Attachment struct {
@@ -46,6 +54,46 @@ func ParseMessage(raw []byte) (ParsedMessage, error) {
 		return result, err
 	}
 	return result, nil
+}
+
+// PlainText returns the most useful readable body in a parsed message.
+// HTML-only transactional emails are common, so HTML is converted when no
+// text/plain MIME part is available.
+func (m ParsedMessage) PlainText() string {
+	if text := cleanText(m.Text); text != "" {
+		return text
+	}
+	if m.HTML == "" {
+		return ""
+	}
+	htmlBody := nonContentHTML.ReplaceAllString(m.HTML, "")
+	htmlBody = lineBreakHTML.ReplaceAllString(htmlBody, "\n")
+	htmlBody = anyHTMLTag.ReplaceAllString(htmlBody, "")
+	return cleanText(html.UnescapeString(htmlBody))
+}
+
+func cleanText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	cleaned := make([]string, 0, len(lines))
+	lastBlank := true
+	for _, line := range lines {
+		line = strings.Join(strings.Fields(line), " ")
+		if line == "" {
+			if !lastBlank {
+				cleaned = append(cleaned, "")
+			}
+			lastBlank = true
+			continue
+		}
+		cleaned = append(cleaned, line)
+		lastBlank = false
+	}
+	for len(cleaned) > 0 && cleaned[len(cleaned)-1] == "" {
+		cleaned = cleaned[:len(cleaned)-1]
+	}
+	return strings.Join(cleaned, "\n")
 }
 
 func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage, decoder *mime.WordDecoder) error {
