@@ -23,13 +23,14 @@ func TestRenderMessageDetailPage(t *testing.T) {
 		"--boundary\r\nContent-Type: text/html\r\n\r\n<html><body><script>alert(1)</script><p>Code: 123456</p></body></html>\r\n" +
 		"--boundary--\r\n")
 	page := renderMessageDetailPage(storage.Message{
-		ID:        "message-id",
-		Address:   "inbox@example.com",
-		From:      "Sender <sender@example.net>",
-		Subject:   "Your verification code",
-		Text:      "Your verification code is 123456",
-		CreatedAt: time.Date(2026, 7, 14, 11, 20, 0, 0, time.UTC),
-		Raw:       raw,
+		ID:            "message-id",
+		Address:       "inbox@example.com",
+		From:          "Sender <sender@example.net>",
+		ForwardedFrom: "original@example.org",
+		Subject:       "Your verification code",
+		Text:          "Your verification code is 123456",
+		CreatedAt:     time.Date(2026, 7, 14, 11, 20, 0, 0, time.UTC),
+		Raw:           raw,
 	}, "inbox", "example.com")
 
 	for _, want := range []string{
@@ -37,6 +38,7 @@ func TestRenderMessageDetailPage(t *testing.T) {
 		`id="verification-code">123456`, `sandbox=""`, "default-src &#39;none&#39;",
 		`data-url="/api/messages/inbox/message-id?format=raw"`,
 		`role="tab"`, `aria-selected="true"`, `role="tabpanel"`,
+		"转发自", "original@example.org",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("rendered page does not contain %q", want)

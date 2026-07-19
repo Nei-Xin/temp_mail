@@ -14,6 +14,28 @@ func TestParsedMessagePlainTextFallsBackToHTML(t *testing.T) {
 	}
 }
 
+func TestForwardedFrom(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers string
+		want    string
+	}{
+		{name: "direct delivery", headers: "To: inbox@example.com\r\nDelivered-To: inbox@example.com\r\n"},
+		{name: "direct plus delivery", headers: "Delivered-To: inbox+news@example.com\r\n"},
+		{name: "gmail forwarding", headers: "X-Forwarded-To: inbox@example.com\r\nX-Forwarded-For: original@gmail.com inbox@example.com\r\n", want: "original@gmail.com"},
+		{name: "original recipient", headers: "Original-Recipient: rfc822; alias@example.net\r\n", want: "alias@example.net"},
+		{name: "delivered-to chain", headers: "Delivered-To: inbox@example.com\r\nDelivered-To: alias@example.net\r\n", want: "alias@example.net"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(tt.headers + "Subject: test\r\n\r\nbody")
+			if got := ForwardedFrom(raw, "inbox@example.com"); got != tt.want {
+				t.Fatalf("ForwardedFrom() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseMessageWithNestedAttachments(t *testing.T) {
 	imageData := []byte{0x89, 0x50, 0x4e, 0x47}
 	documentData := []byte("attachment contents")

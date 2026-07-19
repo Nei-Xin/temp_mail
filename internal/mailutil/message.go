@@ -19,6 +19,7 @@ var (
 	nonContentHTML = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>`)
 	lineBreakHTML  = regexp.MustCompile(`(?i)</?(?:br|p|div|li|tr|h[1-6]|blockquote)\b[^>]*>`)
 	anyHTMLTag     = regexp.MustCompile(`(?s)<[^>]*>`)
+	emailAddress   = regexp.MustCompile("(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 )
 
 type Attachment struct {
@@ -34,6 +35,40 @@ type ParsedMessage struct {
 	Text        string
 	Headers     map[string]string
 	Attachments []Attachment
+}
+
+// ForwardedFrom returns the original recipient mailbox recorded by common
+// forwarding services. The current delivery address is excluded so ordinary
+// direct mail is not labelled as forwarded.
+func ForwardedFrom(raw []byte, currentAddress string) string {
+	msg, err := stdmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+	current := comparableAddress(currentAddress)
+	for _, header := range []string{"X-Forwarded-For", "X-Original-To", "Original-Recipient", "X-Envelope-To", "Envelope-To", "Delivered-To"} {
+		for _, value := range msg.Header[textproto.CanonicalMIMEHeaderKey(header)] {
+			for _, candidate := range emailAddress.FindAllString(value, -1) {
+				candidate = strings.ToLower(strings.Trim(candidate, " <>\t\r\n"))
+				if candidate != "" && comparableAddress(candidate) != current {
+					return candidate
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func comparableAddress(address string) string {
+	address = strings.ToLower(strings.TrimSpace(address))
+	parts := strings.SplitN(address, "@", 2)
+	if len(parts) == 2 {
+		if plus := strings.IndexByte(parts[0], '+'); plus >= 0 {
+			parts[0] = parts[0][:plus]
+		}
+		return parts[0] + "@" + parts[1]
+	}
+	return address
 }
 
 func ParseMessage(raw []byte) (ParsedMessage, error) {

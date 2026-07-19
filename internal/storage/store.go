@@ -11,13 +11,14 @@ import (
 )
 
 type Message struct {
-	ID        string    `json:"id"`
-	Address   string    `json:"address"`
-	From      string    `json:"from"`
-	Subject   string    `json:"subject"`
-	Snippet   string    `json:"snippet"`
-	CreatedAt time.Time `json:"createdAt"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ID            string    `json:"id"`
+	Address       string    `json:"address"`
+	From          string    `json:"from"`
+	ForwardedFrom string    `json:"forwardedFrom,omitempty"`
+	Subject       string    `json:"subject"`
+	Snippet       string    `json:"snippet"`
+	CreatedAt     time.Time `json:"createdAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
 	// Text contains the decoded plain-text body for internal integrations.
 	Text string `json:"-"`
 	// Raw MIME for full fetch

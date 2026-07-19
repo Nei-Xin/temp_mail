@@ -27,7 +27,7 @@ func TestDataNotifiesAfterSaving(t *testing.T) {
 		rcptLocal: store.CreateAddress("inbox"),
 		notifier:  notifier,
 	}
-	raw := "From: Sender <sender@example.net>\r\nSubject: Hello\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nMessage body"
+	raw := "From: Sender <sender@example.net>\r\nX-Forwarded-For: original@example.org\r\nSubject: Hello\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nMessage body"
 	if err := s.Data(strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +37,9 @@ func TestDataNotifiesAfterSaving(t *testing.T) {
 	got := notifier.messages[0]
 	if got.ID == "" || got.Address != "inbox@example.com" || got.Text != "Message body" {
 		t.Fatalf("unexpected notification: %+v", got)
+	}
+	if got.ForwardedFrom != "original@example.org" {
+		t.Fatalf("ForwardedFrom = %q", got.ForwardedFrom)
 	}
 	if len(store.List("inbox")) != 1 {
 		t.Fatal("message was not saved")

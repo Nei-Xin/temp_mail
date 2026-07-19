@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"temp_mail/internal/mailutil"
 	"temp_mail/internal/storage"
 
 	"github.com/emersion/go-smtp"
@@ -179,13 +180,15 @@ func (s *session) Data(r io.Reader) error {
 			snippet = truncateRunes(t, 160)
 		}
 	}
+	deliveryAddress := fmt.Sprintf("%s@%s", s.rcptLocal, s.domain)
 	saved, saveErr := s.store.Save(s.rcptLocal, storage.Message{
-		Address: fmt.Sprintf("%s@%s", s.rcptLocal, s.domain),
-		From:    from,
-		Subject: subj,
-		Snippet: snippet,
-		Text:    textBody,
-		Raw:     raw,
+		Address:       deliveryAddress,
+		From:          from,
+		ForwardedFrom: mailutil.ForwardedFrom(raw, deliveryAddress),
+		Subject:       subj,
+		Snippet:       snippet,
+		Text:          textBody,
+		Raw:           raw,
 	})
 	if saveErr != nil {
 		return saveErr

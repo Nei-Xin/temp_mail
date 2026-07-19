@@ -95,12 +95,13 @@ func TestSendIncludesHTMLOnlyBody(t *testing.T) {
 
 func TestFormatMessageEscapesHTMLAndHighlightsCode(t *testing.T) {
 	text := formatMessage(storage.Message{
-		Address: "box@example.com",
-		From:    "<sender@example.net>",
-		Subject: "Your verification code",
-		Text:    "Code: 123456 & keep it private",
+		Address:       "box@example.com",
+		From:          "<sender@example.net>",
+		ForwardedFrom: "original@example.org",
+		Subject:       "Your verification code",
+		Text:          "Code: 123456 & keep it private",
 	})
-	for _, want := range []string{"&lt;sender@example.net&gt;", "<b>验证码</b>", "<code>123456</code>", "&amp; keep it private"} {
+	for _, want := range []string{"&lt;sender@example.net&gt;", "<b>验证码</b>", "<code>123456</code>", "&amp; keep it private", "转发自", "original@example.org"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("formatted text does not contain %q: %q", want, text)
 		}

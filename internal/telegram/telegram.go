@@ -215,6 +215,9 @@ func formatMessages(msg storage.Message, body string) []string {
 		html.EscapeString(from),
 		html.EscapeString(subject),
 	)
+	if msg.ForwardedFrom != "" {
+		text += "\n\n↪️ <b>转发自</b>\n<code>" + html.EscapeString(truncateRunes(msg.ForwardedFrom, 200)) + "</code>"
+	}
 	if code := mailutil.FindVerificationCode(subject, body); code != "" {
 		text += "\n\n🔐 <b>验证码</b>\n<code>" + html.EscapeString(code) + "</code>"
 	}

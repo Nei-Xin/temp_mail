@@ -282,6 +282,10 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 	if to == "" {
 		to = msg.Address
 	}
+	forwardedFrom := ""
+	if msg.ForwardedFrom != "" {
+		forwardedFrom = `<span class="meta-label">转发自</span><span id="forwarded-from-value" class="meta-value">` + escapeHTML(msg.ForwardedFrom) + `</span>`
+	}
 
 	activeView := "raw"
 	if textContent != "" {
@@ -356,6 +360,7 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		"{{SUBJECT}}", escapeHTML(subject),
 		"{{FROM}}", escapeHTML(from),
 		"{{TO}}", escapeHTML(to),
+		"{{FORWARDED_FROM}}", forwardedFrom,
 		"{{TIME}}", msg.CreatedAt.Format("2006-01-02 15:04:05"),
 		"{{VERIFICATION}}", verification,
 		"{{ATTACHMENTS}}", attachmentsHTML,
@@ -919,6 +924,7 @@ const indexHTML = `<!doctype html>
     
     .message-header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 0.4rem; }
     .message-from { font-weight: 700; color: #fff; font-size: 0.95rem; letter-spacing: 0.5px; }
+    .forwarded-badge { display: inline-block; margin-top: 0.35rem; padding: 0.15rem 0.45rem; border: 1px solid var(--alien-dim); border-radius: 999px; color: var(--alien-green); font-size: 0.68rem; }
     .message-time { font-size: 0.7rem; color: var(--text-muted); }
     .message-subject { color: var(--alien-green); font-size: 0.9rem; }
     
@@ -1077,6 +1083,7 @@ const indexHTML = `<!doctype html>
             '<div class="message-from">' + escapeHtml(m.from || 'UNKNOWN ENTITY') + '</div>' +
             '<div class="message-time">' + new Date(m.createdAt).toLocaleTimeString() + '</div>' +
           '</div>' +
+          (m.forwardedFrom ? '<div class="forwarded-badge">转发自 ' + escapeHtml(m.forwardedFrom) + '</div>' : '') +
           '<div class="message-subject">' + escapeHtml(m.subject || 'ENCRYPTED') + '</div>' +
           '<div class="message-snippet">' + escapeHtml(m.snippet || '') + '</div>' + 
           '<div style="margin-top:0.5rem;font-size:0.65rem;color:#ff7777;text-align:right;" class="expiry-timer" data-expires="'+escapeHtml(m.expiresAt)+'">' + remaining + '</div>';
@@ -1662,6 +1669,7 @@ const messageDetailTemplate = `<!doctype html>
         <div class="meta-grid">
           <span class="meta-label">发件人</span><span id="from-value" class="meta-value">{{FROM}}</span>
           <span class="meta-label">收件人</span><span id="to-value" class="meta-value">{{TO}}</span>
+          {{FORWARDED_FROM}}
           <span class="meta-label">时间</span><time class="meta-value">{{TIME}}</time>
         </div>
         <div class="header-tools">
