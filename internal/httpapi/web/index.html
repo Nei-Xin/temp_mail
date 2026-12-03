@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TempMail — 现代临时邮箱</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('tm_theme');
+        var theme = (saved === 'light' || saved === 'dark')
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch (_) {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script defer src="/static/qr.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+              <rect width="32" height="32" rx="8" fill="#4F46E5"/>
+              <path d="M7 11.5A2.5 2.5 0 0 1 9.5 9h13A2.5 2.5 0 0 1 25 11.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 7 20.5v-9Z" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
+              <path d="m8 11 8 6 8-6" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-name">TempMail</span>
+          <span id="ttl-badge" class="ttl-pill">30 分钟后销毁</span>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="sse-status" class="status-pill" title="邮件实时接收状态">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-label-text">连接中</span>
+          </div>
+
+          <button type="button" id="notify-btn" class="btn btn-icon btn-ghost notify-toggle" title="桌面新邮件通知" aria-pressed="false" aria-label="切换桌面新邮件通知">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          </button>
+
+          <button type="button" id="theme-toggle" class="btn btn-icon btn-ghost" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+            <span id="theme-icon-sun" style="display:inline-flex" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></span>
+            <span id="theme-icon-moon" style="display:inline-flex" aria-hidden="true" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></span>
+          </button>
+
+          <button type="button" id="open-compose-btn" class="btn btn-primary btn-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/></svg>
+            <span>写邮件</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <section class="address-bar" aria-label="临时邮箱控制栏">
+        <div class="address-row">
+          <div class="address-input-group">
+            <label class="sr-only" for="local-input">邮箱前缀</label>
+            <input id="local-input" type="text" placeholder="输入自定义前缀，留空随机生成" autocomplete="off" spellcheck="false" />
+            <span id="domain-suffix" class="address-domain">@tmp.local</span>
+          </div>
+
+          <div class="address-actions">
+            <button type="button" id="apply-addr-btn" class="btn btn-primary">应用前缀</button>
+            <button type="button" id="random-addr-btn" class="btn btn-secondary" title="生成随机邮箱">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="12" height="12" x="2" y="10" rx="2" ry="2"/><path d="m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6"/><path d="M6 18h.01"/><path d="M10 14h.01"/><path d="M15 6h.01"/><path d="M18 9h.01"/></svg>
+              <span>随机</span>
+            </button>
+            <button type="button" id="copy-addr-btn" class="btn" title="复制完整邮箱地址">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+              <span id="copy-addr-label">复制</span>
+            </button>
+            <button type="button" id="qr-btn" class="btn btn-icon" title="显示二维码" aria-label="显示邮箱二维码">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></svg>
+            </button>
+
+            <div class="history-dropdown">
+              <button type="button" id="history-toggle-btn" class="btn btn-icon" title="历史邮箱切换" aria-expanded="false" aria-controls="history-menu" aria-label="历史邮箱列表">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+              </button>
+              <div id="history-menu" class="dropdown-menu" hidden>
+                <div class="dropdown-header">最近使用的邮箱</div>
+                <div id="history-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="address-meta">
+          <div class="active-address-display">
+            <span>当前收件地址</span>
+            <code id="active-addr-code" class="active-address-code">正在初始化…</code>
+          </div>
+          <span id="ttl-hint">收到邮件后将在保留时间结束时自动销毁，支持 +别名 投递</span>
+        </div>
+      </section>
+
+      <section id="workspace" class="workspace" aria-label="收件箱与邮件阅读区">
+        <aside class="inbox-pane" aria-label="收件箱列表">
+          <div class="pane-toolbar">
+            <div class="pane-title-row">
+              <div class="pane-title">
+                <span>收件箱</span>
+                <span id="inbox-count" class="count-badge" aria-live="polite">0</span>
+              </div>
+              <div class="pane-actions">
+                <button type="button" id="refresh-btn" class="btn btn-icon btn-sm btn-ghost" title="立即刷新" aria-label="刷新收件箱">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                </button>
+                <button type="button" id="clear-btn" class="btn btn-icon btn-sm btn-danger-ghost" title="清空当前邮箱" aria-label="清空当前邮箱">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <label class="sr-only" for="search-input">筛选邮件</label>
+              <input id="search-input" type="search" placeholder="搜索发件人、主题、验证码…" autocomplete="off" />
+              <button type="button" id="search-clear" class="search-clear" aria-label="清空搜索" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="message-list" class="message-list" aria-live="polite"></div>
+        </aside>
+
+        <section class="reader-pane" aria-label="邮件正文阅读器">
+          <div id="reader-empty" class="empty-panel">
+            <div class="empty-icon-box" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+            </div>
+            <h3>选择一封邮件查看详情</h3>
+            <p>新邮件到达后会通过实时通道自动出现在左侧列表，验证码支持在列表内一键复制。</p>
+            <button type="button" id="self-test-btn" class="btn btn-secondary btn-sm">给自己发送一封测试邮件</button>
+          </div>
+
+          <div id="reader-shell" class="reader-shell" hidden>
+            <div class="reader-mobile-back">
+              <button type="button" id="mobile-back-btn" class="btn btn-sm btn-ghost">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+                <span>返回列表</span>
+              </button>
+            </div>
+
+            <header class="reader-header">
+              <h2 id="reader-subject" class="reader-subject"></h2>
+              <div class="meta-grid">
+                <span class="meta-label">发件人</span><span id="reader-from" class="meta-value"></span>
+                <span class="meta-label">收件人</span><span id="reader-to" class="meta-value"></span>
+                <span id="reader-forwarded-label" class="meta-label" hidden>转发自</span><span id="reader-forwarded" class="meta-value" hidden></span>
+                <span class="meta-label">时间</span><time id="reader-time" class="meta-value"></time>
+              </div>
+
+              <div class="header-tools">
+                <button type="button" id="reader-code-chip" class="code-chip" hidden>
+                  <span class="code-chip-label">验证码</span>
+                  <strong id="reader-code"></strong>
+                  <span class="code-chip-hint">点击复制</span>
+                </button>
+                <button type="button" id="reader-reply-btn" class="btn btn-sm btn-secondary">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+                  <span>回复</span>
+                </button>
+                <button type="button" id="reader-copy-from-btn" class="btn btn-sm">复制发件人</button>
+                <a id="reader-open-tab" class="btn btn-sm" target="_blank" rel="noopener">独立页</a>
+                <a id="reader-download-eml" class="btn btn-sm" download="message.eml">下载 EML</a>
+                <button type="button" id="reader-delete-btn" class="btn btn-sm btn-danger-ghost">删除</button>
+              </div>
+
+              <div id="reader-attachments" class="attachments-box" hidden>
+                <div class="attachments-title">
+                  <strong>附件</strong>
+                  <span id="reader-attachment-count"></span>
+                </div>
+                <div id="reader-attachment-list" class="attachment-list"></div>
+              </div>
+            </header>
+
+            <div id="reader-ext-bar" class="external-image-bar" hidden>
+              <span id="reader-ext-text">已拦截外部图片，以保护发件追踪隐私</span>
+              <button type="button" id="reader-ext-toggle" class="btn btn-sm btn-secondary">加载外部图片</button>
+            </div>
+
+            <div class="view-tabs-bar">
+              <div id="reader-tabs" class="view-tabs" role="tablist" aria-label="邮件内容视图"></div>
+              <button type="button" id="reader-html-mode" class="btn btn-sm btn-ghost" hidden>暗色护眼</button>
+            </div>
+
+            <div class="viewer-body">
+              <section id="view-html" role="tabpanel" aria-labelledby="tab-html" class="message-view" hidden>
+                <iframe id="html-frame" title="HTML 邮件正文" sandbox=""></iframe>
+              </section>
+              <section id="view-text" role="tabpanel" aria-labelledby="tab-text" class="message-view" hidden>
+                <pre id="plain-content" class="text-content"></pre>
+              </section>
+              <section id="view-raw" role="tabpanel" aria-labelledby="tab-raw" class="message-view">
+                <pre id="raw-content" class="text-content raw-content"></pre>
+              </section>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Compose Slide-Over Drawer -->
+  <div id="compose-overlay" class="overlay" hidden>
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="compose-title">
+      <div class="drawer-header">
+        <h2 id="compose-title" class="drawer-title">发送邮件</h2>
+        <button type="button" id="compose-close-btn" class="btn btn-icon btn-sm btn-ghost" aria-label="关闭写邮件窗口">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <form id="compose-form" class="compose-form">
+          <div class="field-group">
+            <label class="field-label" for="compose-from">发件人</label>
+            <input id="compose-from" class="field-input" type="text" readonly />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="compose-to-input">
+              <span>收件人</span>
+              <span style="font-weight:400;color:var(--text-muted)">回车或逗号确认（最多 10 个）</span>
+            </label>
+            <div id="recipient-chips-box" class="chips-box">
+              <input id="compose-to-input" type="text" inputmode="email" placeholder="name@example.com" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="compose-subject">主题</label>
+            <input id="compose-subject" class="field-input" type="text" required placeholder="输入邮件主题" />
+          </div>
+
+          <div class="field-group" style="flex:1">
+            <div class="field-label">
+              <label for="compose-body">正文</label>
+              <div class="segmented" role="group" aria-label="正文格式">
+                <button type="button" id="mode-text-btn" class="is-active">纯文本</button>
+                <button type="button" id="mode-html-btn">HTML</button>
+              </div>
+            </div>
+            <textarea id="compose-body" class="field-textarea" style="flex:1" required placeholder="输入邮件正文内容…"></textarea>
+          </div>
+        </form>
+      </div>
+
+      <div class="drawer-footer">
+        <button type="button" id="compose-clear-btn" class="btn btn-ghost">清空草稿</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="compose-cancel-btn" class="btn">取消</button>
+          <button type="submit" form="compose-form" id="compose-send-btn" class="btn btn-primary">发送邮件</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- QR Modal -->
+  <div id="qr-overlay" class="overlay is-center" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+      <div class="modal-header">
+        <h2 id="qr-title" class="modal-title">临时邮箱二维码</h2>
+        <button type="button" id="qr-close-btn" class="btn btn-icon btn-sm btn-ghost" aria-label="关闭二维码弹窗">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="qr-frame">
+          <canvas id="qr-canvas" width="200" height="200"></canvas>
+        </div>
+        <div id="qr-address" class="qr-address"></div>
+        <button type="button" id="qr-copy-btn" class="btn btn-primary btn-sm" style="width:100%">复制邮箱地址</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

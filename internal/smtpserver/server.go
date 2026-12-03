@@ -3,14 +3,14 @@ package smtpserver
 import (
 	"bytes"
 	"crypto/tls"
-	"encoding/base64"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	stdmail "net/mail"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"temp_mail/internal/mailutil"
 	"temp_mail/internal/storage"
@@ -18,11 +18,71 @@ import (
 	"github.com/emersion/go-smtp"
 )
 
+const (
+	defaultMaxMessageBytes = 20 * 1024 * 1024
+	defaultMaxRecipients   = 20
+)
+
+func (s *Server) DeliverLocal(local, envelopeFrom string, raw []byte) error {
+	norm := mailutil.NormalizeLocal(local)
+	if norm == "" {
+		return fmt.Errorf("invalid recipient local-part")
+	}
+	created := s.store.CreateAddress(norm)
+	return s.deliverToLocals([]string{created}, envelopeFrom, raw)
+}
+
+func (s *Server) deliverToLocals(locals []string, envelopeFrom string, raw []byte) error {
+	parsed, _ := mailutil.ParseMessage(raw)
+	subj := parsed.Headers["Subject"]
+	from := envelopeFrom
+	if headerFrom := parsed.Headers["From"]; headerFrom != "" {
+		from = headerFrom
+	}
+	plainText := parsed.PlainText()
+	snippet := mailutil.ExtractSnippet(plainText, 160)
+	code := mailutil.FindVerificationCode(subj, plainText)
+	hasHTML := strings.TrimSpace(parsed.HTML) != ""
+	attachmentCount := len(parsed.Attachments)
+
+	for _, local := range locals {
+		deliveryAddress := local
+		if s.domain != "" {
+			deliveryAddress = fmt.Sprintf("%s@%s", local, s.domain)
+		}
+		saved, saveErr := s.store.Save(local, storage.Message{
+			Address:          deliveryAddress,
+			From:             from,
+			ForwardedFrom:    mailutil.ForwardedFrom(raw, deliveryAddress),
+			Subject:          subj,
+			Snippet:          snippet,
+			VerificationCode: code,
+			HasHTML:          hasHTML,
+			AttachmentCount:  attachmentCount,
+			Text:             plainText,
+			Raw:              raw,
+		})
+		if saveErr != nil {
+			return saveErr
+		}
+		if s.notifier != nil {
+			s.notifier.Notify(saved)
+		}
+	}
+	return nil
+}
+
 type Server struct {
-	srv    *smtp.Server
-	ln     net.Listener
-	domain string
-	open   atomic.Bool
+	srv          *smtp.Server
+	store        storage.Store
+	notifier     MessageNotifier
+	lnMu         sync.Mutex
+	ln           net.Listener
+	domain       string
+	open         atomic.Bool
+	dataMu       sync.Mutex
+	shuttingDown bool
+	wg           sync.WaitGroup
 }
 
 type MessageNotifier interface {
@@ -34,14 +94,26 @@ func NewServer(store storage.Store, domain string, notifiers ...MessageNotifier)
 	if len(notifiers) > 0 {
 		notifier = notifiers[0]
 	}
-	be := &backend{store: store, domain: strings.ToLower(domain), notifier: notifier}
+	srvWrapper := &Server{
+		store:    store,
+		notifier: notifier,
+		domain:   domain,
+	}
+	be := &backend{
+		server:   srvWrapper,
+		store:    store,
+		domain:   strings.ToLower(strings.TrimSpace(domain)),
+		notifier: notifier,
+	}
 	s := smtp.NewServer(be)
 	s.Domain = domain
-	s.ReadTimeout = 0
-	s.WriteTimeout = 0
-	s.MaxMessageBytes = 20 * 1024 * 1024
+	s.ReadTimeout = 30 * time.Second
+	s.WriteTimeout = 30 * time.Second
+	s.MaxMessageBytes = defaultMaxMessageBytes
+	s.MaxRecipients = defaultMaxRecipients
 	s.AllowInsecureAuth = true
-	return &Server{srv: s, domain: domain}
+	srvWrapper.srv = s
+	return srvWrapper
 }
 
 func (s *Server) ListenAndServe(addr string) error {
@@ -49,286 +121,167 @@ func (s *Server) ListenAndServe(addr string) error {
 	if err != nil {
 		return err
 	}
+	return s.Serve(ln)
+}
+
+func (s *Server) Serve(ln net.Listener) error {
+	s.lnMu.Lock()
 	s.ln = ln
 	s.open.Store(true)
-	return s.srv.Serve(ln)
+	s.lnMu.Unlock()
+
+	err := s.srv.Serve(ln)
+	if err != nil && !s.open.Load() {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) Shutdown() error {
+	s.dataMu.Lock()
+	s.shuttingDown = true
+	s.dataMu.Unlock()
+
 	if s.open.Swap(false) {
-		if s.ln != nil {
-			_ = s.ln.Close()
+		s.lnMu.Lock()
+		ln := s.ln
+		s.lnMu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
 		}
-		s.srv.Close()
+		_ = s.srv.Close()
 	}
+	s.wg.Wait()
 	return nil
 }
 
+func (s *Server) SetTLSConfig(cfg *tls.Config) {
+	s.srv.TLSConfig = cfg
+}
+
+func (s *Server) trackDataStart() bool {
+	if s == nil {
+		return true
+	}
+	s.dataMu.Lock()
+	defer s.dataMu.Unlock()
+	if s.shuttingDown {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) trackDataDone() {
+	if s != nil {
+		s.wg.Done()
+	}
+}
+
 type backend struct {
+	server   *Server
 	store    storage.Store
 	domain   string
 	notifier MessageNotifier
 }
 
-func (b *backend) NewSession(c *smtp.Conn) (smtp.Session, error) {
-	return &session{store: b.store, domain: b.domain, notifier: b.notifier}, nil
+func (b *backend) NewSession(_ *smtp.Conn) (smtp.Session, error) {
+	return &session{
+		server:   b.server,
+		store:    b.store,
+		domain:   b.domain,
+		notifier: b.notifier,
+	}, nil
 }
 
 type session struct {
-	store     storage.Store
-	domain    string
-	from      string
-	rcptLocal string
-	notifier  MessageNotifier
+	server     *Server
+	store      storage.Store
+	domain     string
+	from       string
+	rcptLocals []string
+	notifier   MessageNotifier
 }
 
-func (s *session) AuthPlain(username, password string) error { return nil }
-func (s *session) Mail(from string, opts *smtp.MailOptions) error {
+func (s *session) AuthPlain(_, _ string) error { return nil }
+
+func (s *session) Mail(from string, _ *smtp.MailOptions) error {
 	s.from = from
+	s.rcptLocals = nil
 	return nil
 }
+
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
-	// Accept recipient if domain matches or if no domain provided (catch-all)
-	addr, err := stdmail.ParseAddress(to)
+	addrStr, err := parseRecipientAddress(to)
 	if err != nil {
 		return err
 	}
-	parts := strings.Split(addr.Address, "@")
-	local := parts[0]
+	parts := strings.SplitN(addrStr, "@", 2)
 	if len(parts) == 2 {
-		dom := strings.ToLower(parts[1])
+		dom := strings.ToLower(strings.TrimSpace(parts[1]))
 		if s.domain != "" && dom != strings.ToLower(s.domain) {
 			return fmt.Errorf("recipient domain not accepted: %s", dom)
 		}
 	}
-	// Normalize plus addressing (local+tag)
-	if i := strings.IndexByte(local, '+'); i > 0 {
-		local = local[:i]
+	local := mailutil.NormalizeLocal(parts[0])
+	if local == "" {
+		return fmt.Errorf("invalid recipient local-part")
 	}
-	s.rcptLocal = s.store.CreateAddress(local)
+	created := s.store.CreateAddress(local)
+	for _, existing := range s.rcptLocals {
+		if existing == created {
+			return nil
+		}
+	}
+	if len(s.rcptLocals) >= defaultMaxRecipients {
+		return fmt.Errorf("too many recipients")
+	}
+	s.rcptLocals = append(s.rcptLocals, created)
 	return nil
 }
+
+func parseRecipientAddress(to string) (string, error) {
+	clean := strings.TrimSpace(to)
+	if parsed, err := stdmail.ParseAddress(clean); err == nil {
+		return parsed.Address, nil
+	} else if !strings.Contains(clean, "@") {
+		bare := strings.Trim(clean, "<> \t\r\n")
+		if bare != "" {
+			return bare, nil
+		}
+		return "", err
+	} else {
+		return "", err
+	}
+}
+
 func (s *session) Data(r io.Reader) error {
+	if len(s.rcptLocals) == 0 {
+		return fmt.Errorf("no valid recipients")
+	}
+	if !s.server.trackDataStart() {
+		return fmt.Errorf("server is shutting down")
+	}
+	defer s.server.trackDataDone()
+
 	buf := new(bytes.Buffer)
-	if _, err := io.Copy(buf, r); err != nil {
+	if _, err := io.Copy(buf, io.LimitReader(r, defaultMaxMessageBytes+1)); err != nil {
 		return err
 	}
+	if buf.Len() > defaultMaxMessageBytes {
+		return fmt.Errorf("message exceeds maximum size (%d bytes)", defaultMaxMessageBytes)
+	}
 	raw := buf.Bytes()
-	// Parse headers using net/mail to get From and Subject
-	var subj string
-	var snippet string
-	var textBody string
-	from := s.from
-	dec := new(mime.WordDecoder)
-
-	if msg, err := stdmail.ReadMessage(bytes.NewReader(raw)); err == nil {
-		// Decode MIME encoded subject
-		if rawSubj := msg.Header.Get("Subject"); rawSubj != "" {
-			if decodedSubj, err := dec.DecodeHeader(rawSubj); err == nil {
-				subj = decodedSubj
-			} else {
-				subj = rawSubj
-			}
-		}
-
-		// Decode MIME encoded from
-		if h := msg.Header.Get("From"); h != "" {
-			if decodedFrom, err := dec.DecodeHeader(h); err == nil {
-				from = decodedFrom
-			} else {
-				from = h
-			}
-		}
-
-		// Extract snippet from body with encoding support
-		contentType := msg.Header.Get("Content-Type")
-		contentTransferEncoding := strings.ToLower(msg.Header.Get("Content-Transfer-Encoding"))
-
-		if b, err := io.ReadAll(msg.Body); err == nil {
-			bodyBytes := b
-			bodyText := ""
-
-			// Handle multipart messages
-			if strings.Contains(contentType, "multipart") {
-				bodyText = extractTextFromMultipart(string(b), contentType)
-			} else {
-				// Decode body if encoded
-				switch contentTransferEncoding {
-				case "base64":
-					bodyStr := strings.ReplaceAll(string(b), "\r\n", "")
-					bodyStr = strings.ReplaceAll(bodyStr, "\n", "")
-					if decoded, err := base64.StdEncoding.DecodeString(bodyStr); err == nil {
-						bodyBytes = decoded
-					}
-				case "quoted-printable":
-					bodyBytes = decodeQuotedPrintableSimple(b)
-				}
-				bodyText = string(bodyBytes)
-			}
-
-			// Clean up text for snippet
-			t := strings.ReplaceAll(bodyText, "\r", "")
-			t = strings.ReplaceAll(t, "\n", " ")
-			t = strings.TrimSpace(t)
-
-			// Remove HTML tags if present
-			if strings.Contains(strings.ToLower(contentType), "html") {
-				t = stripHTMLTags(t)
-			}
-
-			textBody = t
-			snippet = truncateRunes(t, 160)
-		}
+	if s.server != nil {
+		return s.server.deliverToLocals(s.rcptLocals, s.from, raw)
 	}
-	deliveryAddress := fmt.Sprintf("%s@%s", s.rcptLocal, s.domain)
-	saved, saveErr := s.store.Save(s.rcptLocal, storage.Message{
-		Address:       deliveryAddress,
-		From:          from,
-		ForwardedFrom: mailutil.ForwardedFrom(raw, deliveryAddress),
-		Subject:       subj,
-		Snippet:       snippet,
-		Text:          textBody,
-		Raw:           raw,
-	})
-	if saveErr != nil {
-		return saveErr
-	}
-	if s.notifier != nil {
-		s.notifier.Notify(saved)
-	}
-	return nil
+	tempSrv := &Server{store: s.store, notifier: s.notifier, domain: s.domain}
+	return tempSrv.deliverToLocals(s.rcptLocals, s.from, raw)
 }
-func (s *session) Reset()        {}
+
+func (s *session) Reset() {
+	s.from = ""
+	s.rcptLocals = nil
+}
+
 func (s *session) Logout() error { return nil }
-
-// Optional: STARTTLS config placeholder (not used for local dev)
-func (s *Server) SetTLSConfig(cfg *tls.Config) {
-	s.srv.TLSConfig = cfg
-}
-
-// extractTextFromMultipart extracts plain text from multipart email
-func extractTextFromMultipart(body, contentType string) string {
-	// Extract boundary
-	boundary := ""
-	if idx := strings.Index(contentType, "boundary="); idx >= 0 {
-		boundary = contentType[idx+9:]
-		boundary = strings.Trim(boundary, `"`)
-		if idx2 := strings.IndexAny(boundary, "; \t\r\n"); idx2 >= 0 {
-			boundary = boundary[:idx2]
-		}
-	}
-
-	if boundary == "" {
-		return body
-	}
-
-	parts := strings.Split(body, "--"+boundary)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" || part == "--" {
-			continue
-		}
-
-		// Split headers and body
-		splitIdx := strings.Index(part, "\r\n\r\n")
-		if splitIdx < 0 {
-			splitIdx = strings.Index(part, "\n\n")
-			if splitIdx < 0 {
-				continue
-			}
-			splitIdx += 2
-		} else {
-			splitIdx += 4
-		}
-
-		headers := part[:splitIdx]
-		content := part[splitIdx:]
-
-		// Only process text/plain parts
-		if !strings.Contains(headers, "text/plain") {
-			continue
-		}
-
-		// Decode content based on Content-Transfer-Encoding
-		if strings.Contains(headers, "base64") {
-			content = strings.ReplaceAll(content, "\r\n", "")
-			content = strings.ReplaceAll(content, "\n", "")
-			if decoded, err := base64.StdEncoding.DecodeString(content); err == nil {
-				return string(decoded)
-			}
-		} else if strings.Contains(headers, "quoted-printable") {
-			return string(decodeQuotedPrintableSimple([]byte(content)))
-		}
-
-		return content
-	}
-
-	return ""
-}
-
-// stripHTMLTags removes HTML tags from text
-func stripHTMLTags(s string) string {
-	// Simple HTML tag removal
-	inTag := false
-	var result strings.Builder
-	for _, r := range s {
-		if r == '<' {
-			inTag = true
-			continue
-		}
-		if r == '>' {
-			inTag = false
-			continue
-		}
-		if !inTag {
-			result.WriteRune(r)
-		}
-	}
-	return result.String()
-}
-
-// decodeQuotedPrintableSimple decodes quoted-printable encoded text
-func decodeQuotedPrintableSimple(data []byte) []byte {
-	var result bytes.Buffer
-	i := 0
-	for i < len(data) {
-		if data[i] == '=' {
-			if i+2 < len(data) {
-				// Soft line break
-				if data[i+1] == '\r' && data[i+2] == '\n' {
-					i += 3
-					continue
-				}
-				if data[i+1] == '\n' {
-					i += 2
-					continue
-				}
-				// Hex encoding
-				if i+2 < len(data) {
-					hex := string(data[i+1 : i+3])
-					var b byte
-					if _, err := fmt.Sscanf(hex, "%02X", &b); err == nil {
-						result.WriteByte(b)
-						i += 3
-						continue
-					}
-				}
-			}
-			// Invalid encoding, keep the =
-			result.WriteByte(data[i])
-			i++
-		} else {
-			result.WriteByte(data[i])
-			i++
-		}
-	}
-	return result.Bytes()
-}
-
-func truncateRunes(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	return string(runes[:max]) + "..."
-}

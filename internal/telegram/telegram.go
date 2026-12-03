@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
@@ -18,8 +20,10 @@ import (
 )
 
 const (
-	defaultAPIBase  = "https://api.telegram.org"
-	maxMessageRunes = 4096
+	defaultAPIBase    = "https://api.telegram.org"
+	maxMessageUTF16   = 4096
+	maxRetryAttempts  = 2
+	maxRetryAfterWait = 15 * time.Second
 )
 
 // Dispatcher asynchronously forwards incoming mail to one Telegram chat.
@@ -29,6 +33,8 @@ type Dispatcher struct {
 	apiBase string
 	client  *http.Client
 	queue   chan storage.Message
+	mu      sync.RWMutex
+	closed  bool
 	wg      sync.WaitGroup
 	once    sync.Once
 }
@@ -46,9 +52,14 @@ func NewDispatcher(token, chatID string) *Dispatcher {
 	return d
 }
 
-// Notify queues a message without delaying SMTP delivery. If the queue is full,
-// the email remains stored and only its Telegram notification is dropped.
+// Notify queues a message without delaying SMTP delivery. If the queue is full
+// or the dispatcher is already closed, only the notification is dropped.
 func (d *Dispatcher) Notify(msg storage.Message) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return
+	}
 	select {
 	case d.queue <- msg:
 	default:
@@ -58,7 +69,10 @@ func (d *Dispatcher) Notify(msg storage.Message) {
 
 func (d *Dispatcher) Close() {
 	d.once.Do(func() {
+		d.mu.Lock()
+		d.closed = true
 		close(d.queue)
+		d.mu.Unlock()
 		d.wg.Wait()
 	})
 }
@@ -80,7 +94,7 @@ func (d *Dispatcher) send(ctx context.Context, msg storage.Message) error {
 	body := msg.Text
 	if parsedBody := parsed.PlainText(); parsedBody != "" {
 		// MIME parsing handles nested and HTML-only messages more reliably than
-		// the lightweight preview extraction performed while receiving SMTP.
+		// pre-extracted text alone.
 		body = parsedBody
 	}
 	if body == "" {
@@ -121,22 +135,7 @@ func (d *Dispatcher) postJSON(ctx context.Context, method string, payload any) e
 	if err != nil {
 		return err
 	}
-	url := strings.TrimRight(d.apiBase, "/") + "/bot" + d.token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("request failed: %s", strings.ReplaceAll(err.Error(), d.token, "[REDACTED]"))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Telegram API returned %s", resp.Status)
-	}
-	return nil
+	return d.doAPIRequest(ctx, method, "application/json", body)
 }
 
 func (d *Dispatcher) sendAttachment(ctx context.Context, attachment mailutil.Attachment) error {
@@ -155,7 +154,7 @@ func (d *Dispatcher) postFile(ctx context.Context, method, field string, attachm
 	if err := writer.WriteField("chat_id", d.chatID); err != nil {
 		return err
 	}
-	caption := "📎 <b>" + html.EscapeString(truncateRunes(attachment.Filename, 900)) + "</b>"
+	caption := "📎 <b>" + html.EscapeString(mailutil.TruncateRunes(attachment.Filename, 900)) + "</b>"
 	if err := writer.WriteField("caption", caption); err != nil {
 		return err
 	}
@@ -172,22 +171,125 @@ func (d *Dispatcher) postFile(ctx context.Context, method, field string, attachm
 	if err := writer.Close(); err != nil {
 		return err
 	}
+	return d.doAPIRequest(ctx, method, writer.FormDataContentType(), body.Bytes())
+}
 
+type apiError struct {
+	statusCode  int
+	status      string
+	description string
+	retryAfter  time.Duration
+}
+
+func (e *apiError) Error() string {
+	if e.description != "" {
+		return fmt.Sprintf("Telegram API returned %s: %s", e.status, e.description)
+	}
+	return fmt.Sprintf("Telegram API returned %s", e.status)
+}
+
+func (e *apiError) retryable() bool {
+	return e.statusCode == http.StatusTooManyRequests || e.statusCode >= http.StatusInternalServerError
+}
+
+func (d *Dispatcher) doAPIRequest(ctx context.Context, method, contentType string, bodyBytes []byte) error {
 	url := strings.TrimRight(d.apiBase, "/") + "/bot" + d.token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("request failed: %s", strings.ReplaceAll(err.Error(), d.token, "[REDACTED]"))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Telegram API returned %s", resp.Status)
+
+	for attempt := 0; attempt <= maxRetryAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return d.redactError(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := d.client.Do(req)
+		if err != nil {
+			redacted := fmt.Errorf("request failed: %s", d.redactString(err.Error()))
+			if attempt < maxRetryAttempts && ctx.Err() == nil {
+				if waitErr := waitContext(ctx, backoffDuration(attempt, 0)); waitErr != nil {
+					return redacted
+				}
+				continue
+			}
+			return redacted
+		}
+
+		apiErr := d.consumeResponse(resp)
+		if apiErr == nil {
+			return nil
+		}
+
+		var tgErr *apiError
+		if errors.As(apiErr, &tgErr) && tgErr.retryable() && attempt < maxRetryAttempts {
+			wait := backoffDuration(attempt, tgErr.retryAfter)
+			if waitErr := waitContext(ctx, wait); waitErr != nil {
+				return apiErr
+			}
+			continue
+		}
+		return apiErr
 	}
 	return nil
+}
+
+func (d *Dispatcher) consumeResponse(resp *http.Response) error {
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+
+	var parsed struct {
+		Description string `json:"description"`
+		Parameters  struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	_ = json.Unmarshal(snippet, &parsed)
+
+	return &apiError{
+		statusCode:  resp.StatusCode,
+		status:      resp.Status,
+		description: d.redactString(parsed.Description),
+		retryAfter:  time.Duration(parsed.Parameters.RetryAfter) * time.Second,
+	}
+}
+
+func (d *Dispatcher) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(d.redactString(err.Error()))
+}
+
+func (d *Dispatcher) redactString(s string) string {
+	if d.token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, d.token, "[REDACTED]")
+}
+
+func backoffDuration(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > maxRetryAfterWait {
+			return maxRetryAfterWait
+		}
+		return retryAfter
+	}
+	return time.Duration(500<<attempt) * time.Millisecond
+}
+
+func waitContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func formatMessage(msg storage.Message) string {
@@ -199,12 +301,12 @@ func formatMessage(msg storage.Message) string {
 }
 
 func formatMessages(msg storage.Message, body string) []string {
-	subject := truncateRunes(msg.Subject, 200)
+	subject := mailutil.TruncateRunes(msg.Subject, 200)
 	if subject == "" {
 		subject = "(无主题)"
 	}
-	address := truncateRunes(msg.Address, 200)
-	from := truncateRunes(msg.From, 200)
+	address := mailutil.TruncateRunes(msg.Address, 200)
+	from := mailutil.TruncateRunes(msg.From, 200)
 
 	text := fmt.Sprintf(
 		"📬 <b>新邮件到达</b>\n\n"+
@@ -216,9 +318,13 @@ func formatMessages(msg storage.Message, body string) []string {
 		html.EscapeString(subject),
 	)
 	if msg.ForwardedFrom != "" {
-		text += "\n\n↪️ <b>转发自</b>\n<code>" + html.EscapeString(truncateRunes(msg.ForwardedFrom, 200)) + "</code>"
+		text += "\n\n↪️ <b>转发自</b>\n<code>" + html.EscapeString(mailutil.TruncateRunes(msg.ForwardedFrom, 200)) + "</code>"
 	}
-	if code := mailutil.FindVerificationCode(subject, body); code != "" {
+	code := msg.VerificationCode
+	if code == "" {
+		code = mailutil.FindVerificationCode(subject, body)
+	}
+	if code != "" {
 		text += "\n\n🔐 <b>验证码</b>\n<code>" + html.EscapeString(code) + "</code>"
 	}
 	if strings.TrimSpace(body) == "" {
@@ -237,7 +343,7 @@ func formatMessages(msg storage.Message, body string) []string {
 			prefix = firstPrefix
 			base = text
 		}
-		budget := maxMessageRunes - len([]rune(base+prefix+suffix))
+		budget := maxMessageUTF16 - utf16Len(base+prefix+suffix)
 		chunk, rest := takeEscapedChunk(remaining, budget)
 		result = append(result, base+prefix+html.EscapeString(chunk)+suffix)
 		remaining = rest
@@ -245,14 +351,26 @@ func formatMessages(msg storage.Message, body string) []string {
 	return result
 }
 
-// takeEscapedChunk limits the actual HTML payload because characters such as
-// '&' expand when escaped. Repeated calls retain every character in the body.
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// takeEscapedChunk limits the escaped HTML payload by UTF-16 code units because
+// Telegram counts 4096 characters in UTF-16 and entities such as '&amp;' expand.
 func takeEscapedChunk(text string, budget int) (string, string) {
 	runes := []rune(text)
 	used := 0
 	end := 0
 	for end < len(runes) {
-		cost := len([]rune(html.EscapeString(string(runes[end]))))
+		cost := utf16Len(html.EscapeString(string(runes[end])))
 		if end > 0 && used+cost > budget {
 			break
 		}
@@ -260,12 +378,4 @@ func takeEscapedChunk(text string, budget int) (string, string) {
 		end++
 	}
 	return string(runes[:end]), string(runes[end:])
-}
-
-func truncateRunes(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	return string(runes[:max-3]) + "..."
 }

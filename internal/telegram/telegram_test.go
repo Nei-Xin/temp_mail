@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"temp_mail/internal/storage"
@@ -44,11 +46,8 @@ func TestSendMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ChatID != "-100123" {
-		t.Fatalf("chat_id = %q", got.ChatID)
-	}
-	if got.ParseMode != "HTML" {
-		t.Fatalf("parse_mode = %q", got.ParseMode)
+	if got.ChatID != "-100123" || got.ParseMode != "HTML" {
+		t.Fatalf("unexpected payload: %+v", got)
 	}
 	for _, want := range []string{"box@example.com", "sender@example.net", "验证码", "123456"} {
 		if !strings.Contains(got.Text, want) {
@@ -146,16 +145,67 @@ func TestSendForwardsPhotoAndDocument(t *testing.T) {
 	}
 }
 
-func TestFormatMessageTruncatesByRune(t *testing.T) {
-	body := strings.Repeat("界&", 4500)
+func TestFormatMessageTruncatesByUTF16(t *testing.T) {
+	body := strings.Repeat("界&🚀", 2500)
 	texts := formatMessages(storage.Message{}, body)
 	for index, text := range texts {
-		if got := len([]rune(text)); got > maxMessageRunes {
-			t.Fatalf("message %d rune count = %d, exceeds %d", index, got, maxMessageRunes)
+		if got := utf16Len(text); got > maxMessageUTF16 {
+			t.Fatalf("message %d UTF-16 count = %d, exceeds %d", index, got, maxMessageUTF16)
 		}
 	}
 	joined := strings.Join(texts, "")
-	if strings.Count(joined, "界") != 4500 || strings.Count(joined, "&amp;") != 4500 {
+	if strings.Count(joined, "🚀") != 2500 || strings.Count(joined, "&amp;") != 2500 {
 		t.Fatal("split messages should retain the complete body")
+	}
+}
+
+func TestNotifyAndCloseConcurrent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	d := NewDispatcher("tok", "1")
+	d.apiBase = srv.URL
+	d.client = srv.Client()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				d.Notify(storage.Message{ID: fmt.Sprintf("%d-%d", id, j), Subject: "hi"})
+			}
+		}(i)
+	}
+	d.Close()
+	d.Close()
+	wg.Wait()
+}
+
+func TestSendRetriesOn429AndParsesError(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":0}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	d := NewDispatcher("secret-token", "123")
+	d.apiBase = srv.URL
+	d.client = srv.Client()
+	defer d.Close()
+
+	if err := d.send(context.Background(), storage.Message{Subject: "Retry", Text: "ok"}); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
 	}
 }

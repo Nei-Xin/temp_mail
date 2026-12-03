@@ -1,243 +1,522 @@
 package smtpclient
 
 import (
+	"bytes"
 	"crypto/tls"
-	"encoding/base64"
+	"errors"
 	"fmt"
+	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
+	stdmail "net/mail"
 	"net/smtp"
+	"net/textproto"
+	"sort"
 	"strings"
 	"time"
+
+	"temp_mail/internal/mailutil"
+
+	"github.com/google/uuid"
 )
 
-// Message 邮件消息
+const (
+	defaultDialTimeout = 10 * time.Second
+	defaultIOTimeout   = 30 * time.Second
+)
+
+// Message represents an outbound email message.
 type Message struct {
-	From    string   // 发件人
-	To      []string // 收件人列表
-	Subject string   // 主题
-	Body    string   // 正文（纯文本）
-	HTML    string   // HTML正文（可选）
+	From       string
+	To         []string
+	ReplyTo    string
+	InReplyTo  string
+	References string
+	Subject    string
+	Body       string
+	HTML       string
 }
 
-// Client SMTP客户端
+// RelayConfig configures an upstream SMTP relay server for outbound delivery.
+type RelayConfig struct {
+	Host               string
+	Port               string
+	Username           string
+	Password           string
+	UseTLS             bool
+	InsecureSkipVerify bool
+}
+
+// LocalDeliverFunc handles messages addressed to the local domain directly.
+type LocalDeliverFunc func(local, from string, raw []byte) error
+
+// Option configures a Client instance.
+type Option func(*Client)
+
+// WithRelay enables outbound delivery through an authenticated/TLS SMTP relay.
+func WithRelay(cfg RelayConfig) Option {
+	return func(c *Client) {
+		c.relay = cfg
+	}
+}
+
+// WithLocalDeliver enables direct local delivery for recipients matching the local domain.
+func WithLocalDeliver(fn LocalDeliverFunc) Option {
+	return func(c *Client) {
+		c.localDeliver = fn
+	}
+}
+
+// WithTimeouts overrides dial and I/O timeouts.
+func WithTimeouts(dial, io time.Duration) Option {
+	return func(c *Client) {
+		if dial > 0 {
+			c.dialTimeout = dial
+		}
+		if io > 0 {
+			c.ioTimeout = io
+		}
+	}
+}
+
+// Client sends outbound email either directly via MX, through a relay, or locally.
 type Client struct {
-	domain string // 本地域名
+	domain       string
+	relay        RelayConfig
+	localDeliver LocalDeliverFunc
+	dialTimeout  time.Duration
+	ioTimeout    time.Duration
+	lookupMX     func(name string) ([]*net.MX, error)
 }
 
-// NewClient 创建SMTP客户端
-func NewClient(domain string) *Client {
-	return &Client{domain: domain}
+// NewClient constructs an outbound SMTP client for domain.
+func NewClient(domain string, opts ...Option) *Client {
+	c := &Client{
+		domain:      strings.TrimSpace(domain),
+		dialTimeout: defaultDialTimeout,
+		ioTimeout:   defaultIOTimeout,
+		lookupMX:    net.LookupMX,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
-// Send 发送邮件（通过查找MX记录直接发送）
+// RelayEnabled reports whether an upstream SMTP relay is configured.
+func (c *Client) RelayEnabled() bool {
+	return strings.TrimSpace(c.relay.Host) != ""
+}
+
+// Send validates, constructs, and delivers msg.
 func (c *Client) Send(msg Message) error {
-	// 验证发件人地址
-	if msg.From == "" {
-		return fmt.Errorf("发件人地址不能为空")
+	fromAddr, fromHeader, err := parseEmailAddress(msg.From)
+	if err != nil {
+		return fmt.Errorf("发件人地址无效: %w", err)
+	}
+	if len(msg.To) == 0 {
+		return fmt.Errorf("收件人不能为空")
+	}
+	if strings.TrimSpace(msg.Body) == "" && strings.TrimSpace(msg.HTML) == "" {
+		return fmt.Errorf("邮件正文不能为空")
 	}
 
-	// 构建邮件内容
-	body := c.buildMessage(msg)
-
-	// 按收件人域名分组发送
-	recipientsByDomain := make(map[string][]string)
-	for _, to := range msg.To {
-		domain := extractDomain(to)
-		if domain == "" {
-			return fmt.Errorf("无效的收件人地址: %s", to)
+	var toEnvelope []string
+	var toHeaders []string
+	for _, rawTo := range msg.To {
+		addr, headerVal, err := parseEmailAddress(rawTo)
+		if err != nil {
+			return fmt.Errorf("无效的收件人地址 (%s): %w", rawTo, err)
 		}
-		recipientsByDomain[domain] = append(recipientsByDomain[domain], to)
+		toEnvelope = append(toEnvelope, addr)
+		toHeaders = append(toHeaders, headerVal)
 	}
 
-	// 向每个域名发送邮件
-	var lastErr error
-	for domain, recipients := range recipientsByDomain {
-		if err := c.sendToDomain(domain, msg.From, recipients, body); err != nil {
-			// 简化错误提示
-			errMsg := strings.ToLower(err.Error())
+	var replyToHeader string
+	if strings.TrimSpace(msg.ReplyTo) != "" {
+		_, headerVal, err := parseEmailAddress(msg.ReplyTo)
+		if err != nil {
+			return fmt.Errorf("无效的回复地址 (%s): %w", msg.ReplyTo, err)
+		}
+		replyToHeader = headerVal
+	}
 
-			// 检测常见的拒绝原因
-			if strings.Contains(errMsg, "not authorized") ||
-				strings.Contains(errMsg, "blocked") ||
-				strings.Contains(errMsg, "spamhaus") ||
-				strings.Contains(errMsg, "relay") {
-				// 国际邮箱拒绝
-				if domain == "gmail.com" || domain == "googlemail.com" {
-					lastErr = fmt.Errorf("Gmail 拒绝，建议用 QQ/163")
-				} else if domain == "outlook.com" || domain == "hotmail.com" || domain == "live.com" {
-					lastErr = fmt.Errorf("Outlook 拒绝，建议用 QQ/163")
-				} else {
-					lastErr = fmt.Errorf("对方拒绝接收（IP 被限制）")
-				}
-			} else if strings.Contains(errMsg, "连接失败") || strings.Contains(errMsg, "timeout") {
-				lastErr = fmt.Errorf("连接超时，请稍后重试")
-			} else if strings.Contains(errMsg, "无效") {
-				lastErr = fmt.Errorf("收件人地址无效")
-			} else {
-				// 其他错误，提供通用提示
-				lastErr = fmt.Errorf("发送失败，建议用 QQ/163")
+	rawMsg, err := c.buildMessage(builtMessageInput{
+		fromHeader:    fromHeader,
+		toHeaders:     toHeaders,
+		replyToHeader: replyToHeader,
+		inReplyTo:     mailutil.SanitizeHeaderValue(msg.InReplyTo),
+		references:    mailutil.SanitizeHeaderValue(msg.References),
+		subject:       mailutil.SanitizeHeaderValue(msg.Subject),
+		body:          msg.Body,
+		html:          msg.HTML,
+	})
+	if err != nil {
+		return fmt.Errorf("构建邮件失败: %w", err)
+	}
+
+	var localRecipients []string
+	var externalRecipients []string
+	for _, rcpt := range toEnvelope {
+		dom := extractDomain(rcpt)
+		if dom == "" {
+			return fmt.Errorf("无效的收件人地址: %s", rcpt)
+		}
+		if c.localDeliver != nil && c.domain != "" && strings.EqualFold(dom, c.domain) {
+			localRecipients = append(localRecipients, rcpt)
+			continue
+		}
+		externalRecipients = append(externalRecipients, rcpt)
+	}
+
+	var errs []string
+	for _, rcpt := range localRecipients {
+		local := strings.SplitN(rcpt, "@", 2)[0]
+		if err := c.localDeliver(local, fromAddr, rawMsg); err != nil {
+			errs = append(errs, fmt.Sprintf("本地投递到 %s 失败: %v", rcpt, err))
+		}
+	}
+
+	if len(externalRecipients) > 0 {
+		if c.RelayEnabled() {
+			if err := c.sendViaRelay(fromAddr, externalRecipients, rawMsg); err != nil {
+				errs = append(errs, formatDeliveryError("中继", err))
 			}
-			// 继续尝试其他域名
+		} else {
+			recipientsByDomain := make(map[string][]string)
+			for _, rcpt := range externalRecipients {
+				dom := strings.ToLower(extractDomain(rcpt))
+				recipientsByDomain[dom] = append(recipientsByDomain[dom], rcpt)
+			}
+			for dom, rcpts := range recipientsByDomain {
+				if err := c.sendToDomain(dom, fromAddr, rcpts, rawMsg); err != nil {
+					errs = append(errs, formatDeliveryError(dom, err))
+				}
+			}
 		}
 	}
 
-	return lastErr
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
-// sendToDomain 向指定域名发送邮件
-func (c *Client) sendToDomain(domain string, from string, to []string, body string) error {
-	// 查找MX记录
-	mxRecords, err := net.LookupMX(domain)
-	if err != nil || len(mxRecords) == 0 {
-		// 如果没有MX记录，尝试使用A记录
-		return c.sendToHost(domain+":25", from, to, body)
+func parseEmailAddress(raw string) (envelope string, header string, err error) {
+	if mailutil.HasCRLF(raw) {
+		return "", "", fmt.Errorf("地址包含非法换行符")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("地址为空")
+	}
+	parsed, err := stdmail.ParseAddress(trimmed)
+	if err != nil {
+		return "", "", err
+	}
+	if mailutil.HasCRLF(parsed.Address) || extractDomain(parsed.Address) == "" {
+		return "", "", fmt.Errorf("地址格式不完整")
+	}
+	name := mailutil.SanitizeHeaderValue(parsed.Name)
+	if name == "" {
+		return parsed.Address, parsed.Address, nil
+	}
+	formatted := (&stdmail.Address{Name: name, Address: parsed.Address}).String()
+	return parsed.Address, formatted, nil
+}
+
+type builtMessageInput struct {
+	fromHeader    string
+	toHeaders     []string
+	replyToHeader string
+	inReplyTo     string
+	references    string
+	subject       string
+	body          string
+	html          string
+}
+
+func (c *Client) buildMessage(in builtMessageInput) ([]byte, error) {
+	var sb strings.Builder
+	domain := c.heloDomain()
+
+	sb.WriteString("From: " + in.fromHeader + "\r\n")
+	sb.WriteString("To: " + strings.Join(in.toHeaders, ", ") + "\r\n")
+	if in.replyToHeader != "" {
+		sb.WriteString("Reply-To: " + in.replyToHeader + "\r\n")
+	}
+	if in.inReplyTo != "" {
+		sb.WriteString("In-Reply-To: " + in.inReplyTo + "\r\n")
+	}
+	if in.references != "" {
+		sb.WriteString("References: " + in.references + "\r\n")
+	}
+	sb.WriteString("Subject: " + encodeHeaderWord(in.subject) + "\r\n")
+	sb.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
+	sb.WriteString(fmt.Sprintf("Message-ID: <%s@%s>\r\n", uuid.NewString(), domain))
+	sb.WriteString("MIME-Version: 1.0\r\n")
+
+	hasText := strings.TrimSpace(in.body) != ""
+	hasHTML := strings.TrimSpace(in.html) != ""
+
+	switch {
+	case hasText && hasHTML:
+		var bodyBuf bytes.Buffer
+		mw := multipart.NewWriter(&bodyBuf)
+		fmt.Fprintf(&sb, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", mw.Boundary())
+
+		if err := writeMultipartQPPart(mw, "text/plain; charset=UTF-8", in.body); err != nil {
+			return nil, err
+		}
+		if err := writeMultipartQPPart(mw, "text/html; charset=UTF-8", in.html); err != nil {
+			return nil, err
+		}
+		if err := mw.Close(); err != nil {
+			return nil, err
+		}
+		sb.Write(bodyBuf.Bytes())
+	case hasHTML:
+		sb.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
+		sb.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+		encoded, err := encodeQuotedPrintable(in.html)
+		if err != nil {
+			return nil, err
+		}
+		sb.Write(encoded)
+	default:
+		sb.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+		sb.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+		encoded, err := encodeQuotedPrintable(in.body)
+		if err != nil {
+			return nil, err
+		}
+		sb.Write(encoded)
 	}
 
-	// 尝试每个MX记录（按优先级排序）
+	return []byte(sb.String()), nil
+}
+
+func writeMultipartQPPart(mw *multipart.Writer, contentType, content string) error {
+	hdr := make(textproto.MIMEHeader)
+	hdr.Set("Content-Type", contentType)
+	hdr.Set("Content-Transfer-Encoding", "quoted-printable")
+	part, err := mw.CreatePart(hdr)
+	if err != nil {
+		return err
+	}
+	encoded, err := encodeQuotedPrintable(content)
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(encoded)
+	return err
+}
+
+func encodeQuotedPrintable(s string) ([]byte, error) {
+	var buf bytes.Buffer
+	qp := quotedprintable.NewWriter(&buf)
+	if _, err := qp.Write([]byte(s)); err != nil {
+		return nil, err
+	}
+	if err := qp.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func encodeHeaderWord(v string) string {
+	for _, r := range v {
+		if r > 127 {
+			return mime.BEncoding.Encode("UTF-8", v)
+		}
+	}
+	return v
+}
+
+func (c *Client) heloDomain() string {
+	d := mailutil.SanitizeHeaderValue(c.domain)
+	if d == "" {
+		return "localhost"
+	}
+	return d
+}
+
+var errSTARTTLSFailed = errors.New("starttls handshake failed")
+
+func (c *Client) sendViaRelay(from string, to []string, raw []byte) error {
+	host := strings.TrimSpace(c.relay.Host)
+	port := strings.TrimSpace(c.relay.Port)
+	if port == "" {
+		if c.relay.UseTLS {
+			port = "465"
+		} else {
+			port = "587"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	var auth smtp.Auth
+	if c.relay.Username != "" {
+		auth = smtp.PlainAuth("", c.relay.Username, c.relay.Password, host)
+	}
+
+	tlsCfg := &tls.Config{
+		ServerName:         host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: c.relay.InsecureSkipVerify,
+	}
+
+	if c.relay.UseTLS {
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: c.dialTimeout},
+			Config:    tlsCfg,
+		}
+		conn, err := dialer.Dial("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("连接中继服务器失败 (%s): %w", addr, err)
+		}
+		return c.deliverOnConn(conn, host, from, to, raw, false, auth, tlsCfg)
+	}
+
+	conn, err := (&net.Dialer{Timeout: c.dialTimeout}).Dial("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("连接中继服务器失败 (%s): %w", addr, err)
+	}
+	err = c.deliverOnConn(conn, host, from, to, raw, true, auth, tlsCfg)
+	// When relay has no auth configured and opportunistic STARTTLS failed, retry over plaintext on a fresh socket.
+	if errors.Is(err, errSTARTTLSFailed) && auth == nil {
+		plainConn, dialErr := (&net.Dialer{Timeout: c.dialTimeout}).Dial("tcp", addr)
+		if dialErr != nil {
+			return fmt.Errorf("连接中继服务器失败 (%s): %w", addr, dialErr)
+		}
+		return c.deliverOnConn(plainConn, host, from, to, raw, false, nil, tlsCfg)
+	}
+	return err
+}
+
+func (c *Client) sendToDomain(domain, from string, to []string, raw []byte) error {
+	mxRecords, err := c.lookupMX(domain)
+	if err != nil || len(mxRecords) == 0 {
+		return c.sendToHost(domain, "25", from, to, raw)
+	}
+
+	sorted := append([]*net.MX(nil), mxRecords...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Pref < sorted[j].Pref
+	})
+
 	var lastErr error
-	for _, mx := range mxRecords {
-		host := strings.TrimSuffix(mx.Host, ".")
-		if err := c.sendToHost(host+":25", from, to, body); err == nil {
+	for _, mx := range sorted {
+		host := strings.TrimSuffix(strings.TrimSpace(mx.Host), ".")
+		if host == "" {
+			continue
+		}
+		if err := c.sendToHost(host, "25", from, to, raw); err == nil {
 			return nil
 		} else {
-			lastErr = err // 只保留最后一个错误
+			lastErr = err
 		}
 	}
-
+	if lastErr == nil {
+		return fmt.Errorf("未找到可用 MX 主机")
+	}
 	return lastErr
 }
 
-// sendToHost 向指定主机发送邮件
-func (c *Client) sendToHost(addr string, from string, to []string, body string) error {
-	// 连接到SMTP服务器
-	client, err := smtp.Dial(addr)
+func (c *Client) sendToHost(host, port, from string, to []string, raw []byte) error {
+	addr := net.JoinHostPort(host, port)
+	tlsCfg := &tls.Config{
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	conn, err := (&net.Dialer{Timeout: c.dialTimeout}).Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("连接失败 %s: %w", addr, err)
 	}
+	err = c.deliverOnConn(conn, host, from, to, raw, true, nil, tlsCfg)
+	if errors.Is(err, errSTARTTLSFailed) {
+		plainConn, dialErr := (&net.Dialer{Timeout: c.dialTimeout}).Dial("tcp", addr)
+		if dialErr != nil {
+			return fmt.Errorf("明文重连失败 %s: %w", addr, dialErr)
+		}
+		return c.deliverOnConn(plainConn, host, from, to, raw, false, nil, tlsCfg)
+	}
+	return err
+}
+
+func (c *Client) deliverOnConn(conn net.Conn, host, from string, to []string, raw []byte, trySTARTTLS bool, auth smtp.Auth, tlsCfg *tls.Config) error {
+	_ = conn.SetDeadline(time.Now().Add(c.ioTimeout))
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("SMTP 握手失败 (%s): %w", host, err)
+	}
 	defer client.Close()
 
-	// 发送HELO命令
-	if err = client.Hello(c.domain); err != nil {
-		return fmt.Errorf("HELO失败 (domain=%s): %w", c.domain, err)
+	if err := client.Hello(c.heloDomain()); err != nil {
+		return fmt.Errorf("HELO 失败 (%s): %w", host, err)
 	}
 
-	// 尝试升级到 TLS（如果服务器支持）
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		tlsConfig := &tls.Config{
-			ServerName:         strings.Split(addr, ":")[0],
-			InsecureSkipVerify: false, // 验证证书
-		}
-		if err = client.StartTLS(tlsConfig); err != nil {
-			// TLS 失败不致命，继续尝试明文发送
-			// 但记录日志便于调试
-			// log.Printf("STARTTLS 失败，继续使用明文: %v", err)
+	if trySTARTTLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(tlsCfg); err != nil {
+				return fmt.Errorf("%w: %v", errSTARTTLSFailed, err)
+			}
 		}
 	}
 
-	// 设置发件人
-	if err = client.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM失败 (from=%s): %w", from, err)
+	if auth != nil {
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("SMTP 认证失败: %w", err)
+		}
 	}
 
-	// 设置收件人
+	if err := client.Mail(from); err != nil {
+		return fmt.Errorf("MAIL FROM 被拒绝: %w", err)
+	}
 	for _, recipient := range to {
-		if err = client.Rcpt(recipient); err != nil {
-			return fmt.Errorf("RCPT TO失败 (to=%s): %w", recipient, err)
+		if err := client.Rcpt(recipient); err != nil {
+			return fmt.Errorf("RCPT TO (%s) 被拒绝: %w", recipient, err)
 		}
 	}
 
-	// 发送邮件内容
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("DATA命令失败: %w", err)
+		return fmt.Errorf("DATA 命令失败: %w", err)
 	}
-
-	_, err = w.Write([]byte(body))
-	if err != nil {
-		w.Close()
-		return fmt.Errorf("写入邮件内容失败: %w", err)
+	if _, err := w.Write(raw); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("写入邮件正文失败: %w", err)
 	}
-
-	if err = w.Close(); err != nil {
-		return fmt.Errorf("关闭DATA失败: %w", err)
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("提交邮件失败: %w", err)
 	}
-
-	// 退出
 	return client.Quit()
 }
 
-// extractDomain 从邮件地址中提取域名
 func extractDomain(email string) string {
 	parts := strings.Split(email, "@")
 	if len(parts) != 2 {
 		return ""
-	} 
-	return parts[1]
+	}
+	return strings.TrimSpace(parts[1])
 }
 
-// buildMessage 构建邮件内容
-func (c *Client) buildMessage(msg Message) string {
-	var sb strings.Builder
-
-	// 邮件头
-	sb.WriteString(fmt.Sprintf("From: %s\r\n", msg.From))
-	sb.WriteString(fmt.Sprintf("To: %s\r\n", strings.Join(msg.To, ", ")))
-	sb.WriteString(fmt.Sprintf("Subject: %s\r\n", encodeSubject(msg.Subject)))
-	sb.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().Format(time.RFC1123Z)))
-	sb.WriteString("MIME-Version: 1.0\r\n")
-
-	// 如果有HTML内容，使用multipart
-	if msg.HTML != "" {
-		boundary := fmt.Sprintf("boundary_%d", time.Now().Unix())
-		sb.WriteString(fmt.Sprintf("Content-Type: multipart/alternative; boundary=\"%s\"\r\n", boundary))
-		sb.WriteString("\r\n")
-
-		// 纯文本部分
-		if msg.Body != "" {
-			sb.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-			sb.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-			sb.WriteString("Content-Transfer-Encoding: quoted-printable\r\n")
-			sb.WriteString("\r\n")
-			sb.WriteString(msg.Body)
-			sb.WriteString("\r\n")
-		}
-
-		// HTML部分
-		sb.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-		sb.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
-		sb.WriteString("Content-Transfer-Encoding: quoted-printable\r\n")
-		sb.WriteString("\r\n")
-		sb.WriteString(msg.HTML)
-		sb.WriteString("\r\n")
-
-		sb.WriteString(fmt.Sprintf("--%s--\r\n", boundary))
-	} else {
-		// 只有纯文本
-		sb.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-		sb.WriteString("Content-Transfer-Encoding: quoted-printable\r\n")
-		sb.WriteString("\r\n")
-		sb.WriteString(msg.Body)
+func formatDeliveryError(target string, err error) string {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "i/o timeout"):
+		return fmt.Sprintf("%s 连接超时: %s", target, msg)
+	case strings.Contains(lower, "认证失败") || strings.Contains(lower, "535"):
+		return fmt.Sprintf("%s 认证失败: %s", target, msg)
+	case strings.Contains(lower, "550") || strings.Contains(lower, "554") || strings.Contains(lower, "blocked") || strings.Contains(lower, "spamhaus") || strings.Contains(lower, "not authorized"):
+		return fmt.Sprintf("%s 拒收了邮件: %s", target, msg)
+	default:
+		return fmt.Sprintf("%s 投递失败: %s", target, msg)
 	}
-
-	return sb.String()
-}
-
-// encodeSubject 编码邮件主题（支持中文）
-func encodeSubject(subject string) string {
-	// 检查是否包含非ASCII字符
-	needEncode := false
-	for _, r := range subject {
-		if r > 127 {
-			needEncode = true
-			break
-		}
-	}
-
-	if !needEncode {
-		return subject
-	}
-
-	// 使用Base64编码
-	encoded := base64.StdEncoding.EncodeToString([]byte(subject))
-	return fmt.Sprintf("=?UTF-8?B?%s?=", encoded)
 }

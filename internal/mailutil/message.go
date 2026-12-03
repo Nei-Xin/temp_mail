@@ -3,6 +3,7 @@ package mailutil
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -73,11 +74,14 @@ func comparableAddress(address string) string {
 
 func ParseMessage(raw []byte) (ParsedMessage, error) {
 	result := ParsedMessage{Headers: make(map[string]string)}
+	if len(raw) == 0 {
+		return result, nil
+	}
 	msg, err := stdmail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return result, err
 	}
-	decoder := new(mime.WordDecoder)
+	decoder := NewWordDecoder()
 	for key := range msg.Header {
 		value := msg.Header.Get(key)
 		if decoded, decodeErr := decoder.DecodeHeader(value); decodeErr == nil {
@@ -131,6 +135,10 @@ func cleanText(text string) string {
 	return strings.Join(cleaned, "\n")
 }
 
+func (m ParsedMessage) hasAnyContent() bool {
+	return m.Text != "" || m.HTML != "" || len(m.Attachments) > 0
+}
+
 func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage, decoder *mime.WordDecoder) error {
 	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
 	if err != nil || mediaType == "" {
@@ -149,19 +157,31 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage
 				return nil
 			}
 			if partErr != nil {
+				// Preserve already-parsed body/attachments if trailing boundary is malformed.
+				if result.hasAnyContent() && (errors.Is(partErr, io.ErrUnexpectedEOF) || strings.Contains(partErr.Error(), "EOF")) {
+					return nil
+				}
+				if result.hasAnyContent() {
+					return nil
+				}
 				return partErr
 			}
 			if err := walkMIME(part.Header, part, result, decoder); err != nil {
 				_ = part.Close()
+				if result.hasAnyContent() {
+					return nil
+				}
 				return err
 			}
 			_ = part.Close()
 		}
 	}
 
-	decodedBody := decodeTransfer(body, header.Get("Content-Transfer-Encoding"))
-	data, err := io.ReadAll(decodedBody)
+	data, err := readDecodedTransfer(body, header.Get("Content-Transfer-Encoding"))
 	if err != nil {
+		if result.hasAnyContent() && errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil
+		}
 		return err
 	}
 
@@ -174,16 +194,26 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage
 		filename = decoded
 	}
 	contentID := strings.Trim(strings.TrimSpace(header.Get("Content-ID")), "<>")
-	isAttachment := filename != "" || strings.EqualFold(disposition, "attachment") || strings.EqualFold(disposition, "inline") || contentID != ""
+	isTextPart := mediaType == "text/plain" || mediaType == "text/html"
+	isAttachment := strings.EqualFold(disposition, "attachment") || filename != "" || contentID != "" || !isTextPart
 
-	if !isAttachment && mediaType == "text/plain" && result.Text == "" {
-		result.Text = string(data)
+	if !isAttachment && isTextPart {
+		if csReader, csErr := DecodeCharset(params["charset"], bytes.NewReader(data)); csErr == nil {
+			if decoded, readErr := io.ReadAll(csReader); readErr == nil {
+				data = decoded
+			}
+		}
+		if mediaType == "text/plain" && result.Text == "" {
+			result.Text = string(data)
+			return nil
+		}
+		if mediaType == "text/html" && result.HTML == "" {
+			result.HTML = string(data)
+			return nil
+		}
 		return nil
 	}
-	if !isAttachment && mediaType == "text/html" && result.HTML == "" {
-		result.HTML = string(data)
-		return nil
-	}
+
 	if isAttachment {
 		if filename == "" {
 			filename = fallbackFilename(mediaType, len(result.Attachments)+1)
@@ -199,14 +229,41 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage
 	return nil
 }
 
-func decodeTransfer(body io.Reader, encoding string) io.Reader {
+func readDecodedTransfer(body io.Reader, encoding string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, body)
+		raw, err := io.ReadAll(body)
+		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, err
+		}
+		var cleaned strings.Builder
+		cleaned.Grow(len(raw))
+		for _, b := range raw {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			cleaned.WriteByte(b)
+		}
+		s := cleaned.String()
+		if s == "" {
+			return nil, nil
+		}
+		if decoded, decErr := base64.StdEncoding.DecodeString(s); decErr == nil {
+			return decoded, nil
+		}
+		unpadded := strings.TrimRight(s, "=")
+		if decoded, decErr := base64.RawStdEncoding.DecodeString(unpadded); decErr == nil {
+			return decoded, nil
+		}
+		return nil, base64.CorruptInputError(0)
 	case "quoted-printable":
-		return quotedprintable.NewReader(body)
+		data, err := io.ReadAll(quotedprintable.NewReader(body))
+		if err != nil && errors.Is(err, io.ErrUnexpectedEOF) && len(data) > 0 {
+			return data, nil
+		}
+		return data, err
 	default:
-		return body
+		return io.ReadAll(body)
 	}
 }
 

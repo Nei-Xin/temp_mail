@@ -1,8 +1,7 @@
-version: "3.8"
-
 services:
   temp-mail:
-    image: neixin/temp-mail:latest
+    build: .
+    image: temp-mail:latest
     container_name: temp-mail
     restart: unless-stopped
 
@@ -13,8 +12,16 @@ services:
     environment:
       HTTP_ADDR: ":8080"
       SMTP_ADDR: ":25"
-      DOMAIN: "example.com"
-      MESSAGE_TTL: "180s"
-      TZ: "Asia/Shanghai"
-      TG_BOT_TOKEN: "${TG_BOT_TOKEN}"
-      TG_CHAT_ID: "${TG_CHAT_ID}"
+      DOMAIN: "${DOMAIN:-example.com}"
+      MESSAGE_TTL: "${MESSAGE_TTL:-30m}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      MAX_MESSAGES: "${MAX_MESSAGES:-5000}"
+      MAX_STORE_MB: "${MAX_STORE_MB:-256}"
+      TG_BOT_TOKEN: "${TG_BOT_TOKEN:-}"
+      TG_CHAT_ID: "${TG_CHAT_ID:-}"
+      # 可选发件 SMTP 中继配置：
+      # RELAY_HOST: "smtp.resend.com"
+      # RELAY_PORT: "465"
+      # RELAY_USER: "resend"
+      # RELAY_PASS: "re_xxx"
+      # RELAY_TLS: "true"

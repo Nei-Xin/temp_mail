@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{TITLE}} - 邮件详情</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('tm_theme');
+        var theme = (saved === 'light' || saved === 'dark')
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch (_) {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script id="html-variants" type="application/json">{{HTML_VARIANTS_JSON}}</script>
+  <script defer src="/static/detail.js"></script>
+</head>
+<body>
+  <main class="detail-page-shell">
+    <nav class="detail-topbar">
+      <a class="back-link" href="/?mailbox={{LOCAL}}">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+        <span>返回收件箱</span>
+      </a>
+      <div class="detail-topbar-right">
+        <span class="detail-status">SECURE MAIL VIEWER</span>
+        <button type="button" id="theme-toggle" class="btn btn-icon btn-sm" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+          <span id="theme-icon-sun" style="display:inline-flex" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></span>
+          <span id="theme-icon-moon" style="display:inline-flex" aria-hidden="true" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></span>
+        </button>
+      </div>
+    </nav>
+
+    <article class="detail-reader">
+      <header class="mail-header">
+        <h1 class="detail-subject">{{SUBJECT}}</h1>
+        <div class="meta-grid">
+          <span class="meta-label">发件人</span><span id="from-value" class="meta-value">{{FROM}}</span>
+          <span class="meta-label">收件人</span><span id="to-value" class="meta-value">{{TO}}</span>
+          {{FORWARDED_FROM}}
+          <span class="meta-label">时间</span><time class="meta-value">{{TIME}}</time>
+        </div>
+        <div class="header-tools">
+          {{VERIFICATION}}
+          <button type="button" class="btn btn-sm" data-copy-target="from-value">复制发件人</button>
+          <button type="button" class="btn btn-sm" data-copy-target="to-value">复制收件人</button>
+        </div>
+        {{ATTACHMENTS}}
+      </header>
+
+      {{EXTERNAL_IMAGE_BAR}}
+
+      <div class="view-tabs-bar">
+        <div class="view-tabs" role="tablist">{{TABS}}</div>
+        {{HTML_MODE_TOGGLE}}
+      </div>
+
+      <div class="detail-viewer-body">{{VIEWS}}</div>
+
+      <footer class="detail-actions-footer">
+        <span>HTML 正文运行在隔离沙箱中，脚本已禁用</span>
+        <div class="detail-action-group">
+          <a class="btn btn-sm" href="{{RAW_URL}}" download="message.eml">下载 EML</a>
+          <a class="btn btn-sm btn-primary" href="/?mailbox={{LOCAL}}">返回收件箱</a>
+        </div>
+      </footer>
+    </article>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
