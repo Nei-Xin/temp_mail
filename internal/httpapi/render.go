@@ -243,13 +243,13 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 			}
 			fmt.Fprintf(
 				&items,
-				`<a class="attachment-item" href="%s" download><span class="attachment-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span><span class="attachment-info"><strong>%s</strong><small>%s · %s</small></span><span class="attachment-download">下载</span></a>`,
+				`<a class="attachment-item" href="%s" download><span class="attachment-icon" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span><span class="attachment-info"><strong>%s</strong><small>%s · %s</small></span><span class="attachment-download">↓</span></a>`,
 				escapeHTMLAttr(att.URL), escapeHTML(att.Filename), kind, escapeHTML(att.SizeText),
 			)
 		}
 		attachmentsHTML = fmt.Sprintf(
-			`<section class="attachments-box"><div class="attachments-title"><strong>附件</strong><span>%d 个</span></div><div class="attachment-list">%s</div></section>`,
-			len(detail.Attachments), items.String(),
+			`<section class="attachments-box"><div class="attachment-list">%s</div></section>`,
+			items.String(),
 		)
 	}
 
@@ -322,23 +322,23 @@ func injectHTMLSafety(htmlContent string, allowExternalImages, darkMode bool) st
 		themeCSS = `<style>
 :root { color-scheme: dark; }
 html, body {
-  background-color: #0f1115 !important;
-  color: #e4e4e7 !important;
+  background-color: #1b1d21 !important;
+  color: #e4e6eb !important;
   margin: 0;
-  padding: 20px 24px;
+  padding: 18px 20px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
 body, div, section, article, main, header, footer, table, tr, td, th, p, span, li, h1, h2, h3, h4, h5, h6 {
   background-color: transparent !important;
-  color: #e4e4e7 !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #e4e6eb !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
 }
-a { color: #818cf8 !important; text-decoration: underline; }
+a { color: #89a8d0 !important; text-decoration: underline; }
 pre, code {
-  background: rgba(255, 255, 255, 0.06) !important;
-  color: #e4e4e7 !important;
+  background: rgba(255, 255, 255, 0.055) !important;
+  color: #e4e6eb !important;
   border-radius: 6px;
   padding: 2px 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -352,14 +352,14 @@ table { max-width: 100%; border-collapse: collapse; }
 :root { color-scheme: light; }
 html, body {
   background-color: #ffffff;
-  color: #0f172a;
+  color: #2c2c30;
   margin: 0;
-  padding: 20px 24px;
+  padding: 18px 20px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
-a { color: #4f46e5; }
+a { color: #5b7aa6; }
 img { max-width: 100%; height: auto; }
 table { max-width: 100%; }
 pre, code {

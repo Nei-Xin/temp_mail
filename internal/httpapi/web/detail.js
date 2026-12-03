@@ -2,7 +2,8 @@
   'use strict';
 
   let rawLoaded = false;
-  let darkMode = false;
+  let darkMode = document.documentElement.dataset.theme === 'dark';
+  let modeOverridden = false;
   let allowExternal = false;
   let toastTimer = null;
 
@@ -112,7 +113,11 @@
   }
 
   document.addEventListener('DOMContentLoaded', function () {
+    darkMode = document.documentElement.dataset.theme === 'dark';
     syncThemeIcons();
+    if (darkMode && variants.dark) {
+      applyIframeVariant();
+    }
 
     const themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
@@ -121,6 +126,9 @@
         document.documentElement.dataset.theme = next;
         try { localStorage.setItem('tm_theme', next); } catch (_) {}
         syncThemeIcons();
+        modeOverridden = false;
+        darkMode = next === 'dark';
+        applyIframeVariant();
       });
     }
 
@@ -157,6 +165,7 @@
     if (modeBtn) {
       modeBtn.addEventListener('click', function () {
         darkMode = !darkMode;
+        modeOverridden = true;
         applyIframeVariant();
       });
     }

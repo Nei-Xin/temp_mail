@@ -10,10 +10,6 @@
     draft: 'tm_compose_draft',
   };
 
-  const AVATAR_PALETTE = [
-    '#4f46e5', '#0284c7', '#059669', '#d97706', '#db2777', '#7c3aed', '#0d9488', '#e11d48',
-  ];
-
   const state = {
     domain: 'tmp.local',
     ttlSeconds: 1800,
@@ -24,6 +20,7 @@
     selectedDetail: null,
     activeView: 'html',
     htmlDarkMode: false,
+    htmlModeOverridden: false,
     allowExternalImages: false,
     rawLoadedForId: '',
     filterQuery: '',
@@ -38,6 +35,7 @@
     toastTimer: null,
     notifyEnabled: false,
     readIds: new Set(),
+    newArrivalIds: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -68,7 +66,7 @@
     state.toastTimer = setTimeout(() => {
       el.classList.remove('show');
       state.toastTimer = null;
-    }, 2800);
+    }, 2400);
   }
 
   async function copyText(value) {
@@ -98,11 +96,11 @@
   function formatRemaining(expiresAt) {
     const sec = Math.max(0, Math.ceil((new Date(expiresAt) - new Date()) / 1000));
     if (sec === 0) return '即将销毁';
-    if (sec < 60) return sec + ' 秒';
+    if (sec < 60) return sec + 's';
     const min = Math.floor(sec / 60);
     const rem = sec % 60;
-    if (min < 60) return rem > 0 ? min + '分' + String(rem).padStart(2, '0') + '秒' : min + ' 分钟';
-    return Math.ceil(min / 60) + ' 小时';
+    if (min < 60) return rem > 0 ? min + 'm ' + String(rem).padStart(2, '0') + 's' : min + 'm';
+    return Math.ceil(min / 60) + 'h';
   }
 
   function remainingRatio(createdAt, expiresAt) {
@@ -116,7 +114,7 @@
   function formatClockTime(iso) {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
   function senderDisplayName(from) {
@@ -131,12 +129,12 @@
     return ch ? ch.toUpperCase() : '?';
   }
 
-  function avatarColor(seed) {
+  function avatarClass(seed) {
     let hash = 0;
     for (let i = 0; i < seed.length; i++) {
       hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
     }
-    return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+    return 'avatar-' + (hash % 8);
   }
 
   function extractEmailAddress(fromHeader) {
@@ -147,17 +145,26 @@
   }
 
   // Theme management
+  function isDarkTheme() {
+    return document.documentElement.dataset.theme === 'dark';
+  }
+
   function syncThemeIcons() {
-    const isDark = document.documentElement.dataset.theme === 'dark';
+    const isDark = isDarkTheme();
     $('theme-icon-sun').hidden = !isDark;
     $('theme-icon-moon').hidden = isDark;
   }
 
   function toggleTheme() {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    const next = isDarkTheme() ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem(STORAGE_KEYS.theme, next); } catch (_) {}
     syncThemeIcons();
+    state.htmlModeOverridden = false;
+    state.htmlDarkMode = next === 'dark';
+    if (state.selectedDetail && state.selectedDetail.html) {
+      applyIframeContent();
+    }
   }
 
   // Read IDs & History persistence
@@ -307,6 +314,25 @@
     } catch (_) {}
   }
 
+  // Inline Address Input Sizing & Dirty State
+  function syncLocalInputUI() {
+    const input = $('local-input');
+    const applyBtn = $('apply-addr-btn');
+    if (!input) return;
+    const val = input.value;
+    const ch = val.length > 0 ? Math.min(26, val.length) : 6;
+    input.style.width = ch + 'ch';
+
+    if (applyBtn) {
+      const trimmed = val.trim();
+      const dirty = Boolean(state.currentLocal) && trimmed !== state.currentLocal;
+      applyBtn.hidden = !dirty;
+      if (dirty) {
+        applyBtn.textContent = trimmed === '' ? '随机 ↵' : '应用 ↵';
+      }
+    }
+  }
+
   // Address lifecycle
   function applyAddress(payload) {
     state.currentLocal = payload.local;
@@ -316,9 +342,13 @@
 
     $('local-input').value = payload.local;
     $('domain-suffix').textContent = '@' + state.domain;
-    $('active-addr-code').textContent = payload.address;
     $('compose-from').value = payload.address;
-    $('ttl-badge').textContent = formatTTL(state.ttlSeconds) + '后销毁';
+    $('ttl-badge').textContent = formatTTL(state.ttlSeconds) + '自动销毁';
+
+    const emptyAddr = $('empty-addr-text');
+    if (emptyAddr) emptyAddr.textContent = payload.address;
+
+    syncLocalInputUI();
 
     const url = new URL(window.location.href);
     url.searchParams.set('mailbox', payload.local);
@@ -329,9 +359,11 @@
 
   async function activateAddress(desiredLocal, announce = true) {
     const btn = $('apply-addr-btn');
-    const prev = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '切换中…';
+    const prev = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '切换中…';
+    }
 
     try {
       const payload = await requestJSON('/api/address?local=' + encodeURIComponent(desiredLocal || ''), { method: 'POST' });
@@ -349,8 +381,29 @@
     } catch (e) {
       showToast(e.message || '创建邮箱失败', 'error');
     } finally {
-      btn.disabled = false;
-      btn.textContent = prev;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prev;
+        syncLocalInputUI();
+      }
+    }
+  }
+
+  async function copyActiveAddress() {
+    if (!state.currentAddress) return;
+    try {
+      await copyText(state.currentAddress);
+      const btn = $('copy-addr-btn');
+      const label = $('copy-addr-label');
+      btn.classList.add('btn-copy-success');
+      label.textContent = '已复制';
+      showToast('已复制邮箱地址', 'success');
+      setTimeout(() => {
+        btn.classList.remove('btn-copy-success');
+        label.textContent = '复制';
+      }, 1500);
+    } catch (_) {
+      showToast('复制失败，请手动选中复制', 'error');
     }
   }
 
@@ -385,6 +438,8 @@
           state.messages[idx] = ev.message;
         } else {
           state.messages.unshift(ev.message);
+          state.newArrivalIds.add(ev.message.id);
+          setTimeout(() => state.newArrivalIds.delete(ev.message.id), 600);
           maybeNotifyBrowser(ev.message);
         }
         renderMessageList();
@@ -467,8 +522,8 @@
       const empty = document.createElement('div');
       empty.className = 'empty-panel';
       empty.innerHTML = state.filterQuery
-        ? '<div class="empty-icon-box"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div><h3>没有匹配的邮件</h3><p>换个关键词或清空筛选条件试试。</p>'
-        : '<div class="empty-icon-box"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg></div><h3>等待新邮件到达</h3><p>将任何邮件发送到上方地址即可自动接收。</p>';
+        ? '<div class="empty-icon-box"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div><h3>没有匹配的邮件</h3><p>换个关键词或清空筛选条件试试。</p>'
+        : '<div class="empty-icon-box"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg></div><h3>收件箱为空</h3><p>发往当前地址的邮件会自动到达。</p>';
       container.appendChild(empty);
       return;
     }
@@ -476,8 +531,9 @@
     for (const m of list) {
       const isRead = state.readIds.has(m.id);
       const isSelected = state.selectedId === m.id;
+      const isNew = state.newArrivalIds.has(m.id);
       const card = document.createElement('div');
-      card.className = 'message-card' + (isRead ? ' is-read' : '') + (isSelected ? ' is-selected' : '');
+      card.className = 'message-card' + (isRead ? ' is-read' : '') + (isSelected ? ' is-selected' : '') + (isNew ? ' is-new' : '');
       card.setAttribute('role', 'button');
       card.tabIndex = 0;
       card.dataset.msgId = m.id;
@@ -495,8 +551,7 @@
       top.className = 'message-card-top';
 
       const avatar = document.createElement('span');
-      avatar.className = 'sender-avatar';
-      avatar.style.background = avatarColor(displayName);
+      avatar.className = 'sender-avatar ' + avatarClass(displayName);
       avatar.textContent = senderInitial(displayName);
 
       const senderMain = document.createElement('div');
@@ -518,6 +573,7 @@
       const timeEl = document.createElement('span');
       timeEl.className = 'message-time';
       timeEl.textContent = formatClockTime(m.createdAt);
+      if (m.createdAt) timeEl.title = new Date(m.createdAt).toLocaleString();
 
       senderMain.appendChild(nameWrap);
       senderMain.appendChild(timeEl);
@@ -543,12 +599,19 @@
         codeBtn.type = 'button';
         codeBtn.className = 'list-code-btn';
         codeBtn.title = '一键复制验证码';
-        codeBtn.textContent = m.verificationCode + ' · 复制';
+        const defaultLabel = m.verificationCode + ' · 复制';
+        codeBtn.textContent = defaultLabel;
         codeBtn.addEventListener('click', async (e) => {
           e.stopPropagation();
           try {
             await copyText(m.verificationCode);
+            codeBtn.classList.add('is-copied');
+            codeBtn.textContent = '✓ 已复制';
             showToast('已复制验证码：' + m.verificationCode, 'success');
+            setTimeout(() => {
+              codeBtn.classList.remove('is-copied');
+              codeBtn.textContent = defaultLabel;
+            }, 1300);
           } catch (_) {
             showToast('复制失败', 'error');
           }
@@ -560,6 +623,7 @@
         const fwd = document.createElement('span');
         fwd.className = 'mini-pill is-forwarded';
         fwd.textContent = '转发自 ' + m.forwardedFrom;
+        fwd.title = '转发自 ' + m.forwardedFrom;
         badges.appendChild(fwd);
       }
 
@@ -664,6 +728,9 @@
       state.selectedDetail = detail;
       state.allowExternalImages = false;
       state.rawLoadedForId = '';
+      if (!state.htmlModeOverridden) {
+        state.htmlDarkMode = isDarkTheme();
+      }
       renderReader(detail);
     } catch (e) {
       showToast(e.message || '加载邮件失败', 'error');
@@ -672,22 +739,36 @@
   }
 
   function renderReader(detail) {
+    const fromRaw = detail.from || '(未知发件人)';
+    const displayName = senderDisplayName(fromRaw);
+
     $('reader-subject').textContent = detail.subject || '(无主题)';
-    $('reader-from').textContent = detail.from || '(未知发件人)';
+    $('reader-from').textContent = fromRaw;
     $('reader-to').textContent = detail.to || detail.address || '';
     $('reader-time').textContent = detail.createdAt ? new Date(detail.createdAt).toLocaleString() : '';
 
+    const avatarEl = $('reader-avatar');
+    if (avatarEl) {
+      avatarEl.className = 'sender-avatar is-lg ' + avatarClass(displayName);
+      avatarEl.textContent = senderInitial(displayName);
+    }
+
+    const fwdWrap = $('reader-forwarded-wrap');
     const hasFwd = Boolean(detail.forwardedFrom);
-    $('reader-forwarded-label').hidden = !hasFwd;
-    $('reader-forwarded').hidden = !hasFwd;
+    if (fwdWrap) fwdWrap.hidden = !hasFwd;
     $('reader-forwarded').textContent = detail.forwardedFrom || '';
 
+    const spotlightRow = $('reader-spotlight-row');
     const codeChip = $('reader-code-chip');
     if (detail.verificationCode) {
       $('reader-code').textContent = detail.verificationCode;
+      $('reader-code-hint').textContent = '点击复制';
+      codeChip.classList.remove('is-copied');
       codeChip.hidden = false;
+      if (spotlightRow) spotlightRow.hidden = false;
     } else {
       codeChip.hidden = true;
+      if (spotlightRow) spotlightRow.hidden = true;
     }
 
     $('reader-open-tab').href = detail.viewUrl || ('/view/' + encodeURIComponent(state.currentLocal) + '/' + encodeURIComponent(detail.id));
@@ -698,13 +779,12 @@
     const attList = $('reader-attachment-list');
     attList.innerHTML = '';
     if (Array.isArray(detail.attachments) && detail.attachments.length > 0) {
-      $('reader-attachment-count').textContent = detail.attachments.length + ' 个';
       for (const att of detail.attachments) {
         const a = document.createElement('a');
         a.className = 'attachment-item';
         a.href = att.url;
         a.setAttribute('download', att.filename || 'attachment');
-        a.innerHTML = '<span class="attachment-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span>';
+        a.innerHTML = '<span class="attachment-icon" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span>';
 
         const info = document.createElement('span');
         info.className = 'attachment-info';
@@ -718,7 +798,7 @@
 
         const dl = document.createElement('span');
         dl.className = 'attachment-download';
-        dl.textContent = '下载';
+        dl.textContent = '↓';
 
         a.appendChild(info);
         a.appendChild(dl);
@@ -1035,7 +1115,7 @@
     if (!state.currentAddress) return;
     $('qr-address').textContent = state.currentAddress;
     try {
-      window.renderQRCodeCanvas($('qr-canvas'), state.currentAddress, 200);
+      window.renderQRCodeCanvas($('qr-canvas'), state.currentAddress, 176);
     } catch (_) {
       showToast('二维码生成失败', 'error');
       return;
@@ -1063,10 +1143,69 @@
     tabs[next].focus();
   }
 
+  // Global keyboard shortcuts when not typing
+  function moveSelection(delta) {
+    const list = filteredMessages();
+    if (list.length === 0) return;
+    const currentIdx = list.findIndex((m) => m.id === state.selectedId);
+    let nextIdx = currentIdx < 0 ? (delta > 0 ? 0 : list.length - 1) : (currentIdx + delta);
+    nextIdx = Math.max(0, Math.min(list.length - 1, nextIdx));
+    if (list[nextIdx] && list[nextIdx].id !== state.selectedId) {
+      selectMessage(list[nextIdx].id);
+    }
+  }
+
+  function handleGlobalKeydown(e) {
+    if (e.key === 'Escape') {
+      if (!$('compose-overlay').hidden) closeCompose();
+      if (!$('qr-overlay').hidden) closeQRModal();
+      const menu = $('history-menu');
+      if (menu && !menu.hidden) {
+        menu.hidden = true;
+        $('history-toggle-btn').setAttribute('aria-expanded', 'false');
+      }
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const active = document.activeElement;
+    const tag = active ? active.tagName : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (active && active.isContentEditable)) return;
+    if (!$('compose-overlay').hidden || !$('qr-overlay').hidden) return;
+
+    if (e.key === 'j' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      moveSelection(1);
+    } else if (e.key === 'k' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveSelection(-1);
+    } else if (e.key === 'c') {
+      e.preventDefault();
+      copyActiveAddress();
+    } else if (e.key === 'r') {
+      e.preventDefault();
+      loadMessages();
+      showToast('已刷新收件箱');
+    } else if (e.key === 'n') {
+      e.preventDefault();
+      openCompose();
+    }
+  }
+
   function bindEvents() {
     $('theme-toggle').addEventListener('click', toggleTheme);
     $('notify-btn').addEventListener('click', toggleNotifications);
 
+    const addrGroup = $('address-input-group');
+    if (addrGroup) {
+      addrGroup.addEventListener('click', (e) => {
+        if (e.target !== $('apply-addr-btn')) {
+          $('local-input').focus();
+        }
+      });
+    }
+
+    $('local-input').addEventListener('input', syncLocalInputUI);
     $('apply-addr-btn').addEventListener('click', () => {
       activateAddress($('local-input').value.trim(), true);
     });
@@ -1074,27 +1213,19 @@
       if (e.key === 'Enter') {
         e.preventDefault();
         activateAddress($('local-input').value.trim(), true);
+      } else if (e.key === 'Escape') {
+        $('local-input').value = state.currentLocal;
+        syncLocalInputUI();
+        $('local-input').blur();
       }
     });
     $('random-addr-btn').addEventListener('click', () => activateAddress('', true));
+    $('copy-addr-btn').addEventListener('click', copyActiveAddress);
 
-    $('copy-addr-btn').addEventListener('click', async () => {
-      if (!state.currentAddress) return;
-      try {
-        await copyText(state.currentAddress);
-        const btn = $('copy-addr-btn');
-        const label = $('copy-addr-label');
-        btn.classList.add('btn-copy-success');
-        label.textContent = '已复制';
-        showToast('已复制邮箱地址', 'success');
-        setTimeout(() => {
-          btn.classList.remove('btn-copy-success');
-          label.textContent = '复制';
-        }, 1600);
-      } catch (_) {
-        showToast('复制失败，请手动选中复制', 'error');
-      }
-    });
+    const emptyCopyBtn = $('empty-addr-copy-btn');
+    if (emptyCopyBtn) {
+      emptyCopyBtn.addEventListener('click', copyActiveAddress);
+    }
 
     // History dropdown
     $('history-toggle-btn').addEventListener('click', (e) => {
@@ -1137,7 +1268,15 @@
       if (!code) return;
       try {
         await copyText(code);
+        const chip = $('reader-code-chip');
+        const hint = $('reader-code-hint');
+        chip.classList.add('is-copied');
+        hint.textContent = '✓ 已复制';
         showToast('已复制验证码：' + code, 'success');
+        setTimeout(() => {
+          chip.classList.remove('is-copied');
+          hint.textContent = '点击复制';
+        }, 1400);
       } catch (_) {
         showToast('复制失败', 'error');
       }
@@ -1155,6 +1294,7 @@
     $('reader-delete-btn').addEventListener('click', () => deleteMessage(state.selectedId));
     $('reader-html-mode').addEventListener('click', () => {
       state.htmlDarkMode = !state.htmlDarkMode;
+      state.htmlModeOverridden = true;
       applyIframeContent();
     });
     $('reader-ext-toggle').addEventListener('click', () => {
@@ -1234,12 +1374,7 @@
       } catch (_) {}
     });
 
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (!$('compose-overlay').hidden) closeCompose();
-        if (!$('qr-overlay').hidden) closeQRModal();
-      }
-    });
+    document.addEventListener('keydown', handleGlobalKeydown);
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && state.currentLocal) {
@@ -1253,6 +1388,7 @@
   }
 
   async function bootstrap() {
+    state.htmlDarkMode = isDarkTheme();
     syncThemeIcons();
     loadPersistedSets();
     bindEvents();
@@ -1262,7 +1398,7 @@
       if (cfg && cfg.domain) state.domain = cfg.domain;
       if (cfg && cfg.ttlSeconds) state.ttlSeconds = cfg.ttlSeconds;
       $('domain-suffix').textContent = '@' + state.domain;
-      $('ttl-badge').textContent = formatTTL(state.ttlSeconds) + '后销毁';
+      $('ttl-badge').textContent = formatTTL(state.ttlSeconds) + '自动销毁';
     } catch (_) {}
 
     const params = new URLSearchParams(window.location.search);
