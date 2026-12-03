@@ -112,6 +112,19 @@ go test -v -race -count=1 ./...
 go vet ./...
 ```
 
+## GitHub Actions 自动构建镜像
+
+仓库已内置 [docker-publish.yml](.github/workflows/docker-publish.yml) 工作流，支持自动测试并构建推送 `linux/amd64` 与 `linux/arm64` 多架构 Docker 镜像至 Docker Hub：
+
+- **必填 Repository Secrets**（GitHub 仓库 `Settings -> Secrets and variables -> Actions -> Secrets`）：
+  - `DOCKERHUB_USERNAME`：Docker Hub 用户名
+  - `DOCKERHUB_TOKEN`：Docker Hub Access Token（建议在 Docker Hub Account Settings 中创建读写权限 Token）
+- **可选 Repository Variable**（`Variables`）：
+  - `DOCKERHUB_REPO`：目标镜像仓库名称，默认为 `temp-mail`（最终镜像为 `<DOCKERHUB_USERNAME>/<DOCKERHUB_REPO>`）
+- **触发规则与镜像标签**：
+  - 推送到 `main` 分支、推送 `v*.*.*` 版本标签或手动触发 `workflow_dispatch` 时，在 Go 测试通过后自动构建并推送多架构镜像，生成 `latest`（默认分支）、`main`、`sha-<commit>` 及语义化版本标签。
+  - 向 `main` 提交 Pull Request 时仅运行测试与 `linux/amd64` 镜像构建校验，不执行推送（无需读取 Secrets）。
+
 ## 注意事项
 
 - 邮件仅存储在内存中，服务重启即清空，适合临时验证与测试场景。
