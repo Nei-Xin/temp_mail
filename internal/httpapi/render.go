@@ -22,7 +22,6 @@ var (
 	externalImgRefRe = regexp.MustCompile(`(?i)(?:src|background|poster)\s*=\s*["']?\s*(?:https?:|//)|url\s*\(\s*["']?\s*(?:https?:|//)`)
 )
 
-// AttachmentMeta describes a downloadable email attachment in API responses.
 type AttachmentMeta struct {
 	Index       int    `json:"index"`
 	Filename    string `json:"filename"`
@@ -33,7 +32,6 @@ type AttachmentMeta struct {
 	URL         string `json:"url"`
 }
 
-// MessageDetail contains parsed bodies, sanitized HTML variants, and attachments.
 type MessageDetail struct {
 	storage.Message
 	To                string           `json:"to"`
@@ -63,7 +61,6 @@ func buildMessageDetail(msg storage.Message, local, _ string) MessageDetail {
 	if headers == nil {
 		headers = map[string]string{}
 	}
-
 	textContent := parsed.Text
 	if textContent == "" {
 		textContent = msg.Text
@@ -72,7 +69,6 @@ func buildMessageDetail(msg storage.Message, local, _ string) MessageDetail {
 	if plainForCode == "" {
 		plainForCode = textContent
 	}
-
 	subject := msg.Subject
 	if subject == "" {
 		subject = headers["Subject"]
@@ -80,69 +76,51 @@ func buildMessageDetail(msg storage.Message, local, _ string) MessageDetail {
 	if msg.VerificationCode == "" {
 		msg.VerificationCode = mailutil.FindVerificationCode(subject, plainForCode)
 	}
-
 	to := headers["To"]
 	if to == "" {
 		to = msg.Address
 	}
 
-	escapedLocal := url.PathEscape(local)
-	escapedID := url.PathEscape(msg.ID)
-	rawURL := fmt.Sprintf("/api/messages/%s/%s?format=raw", escapedLocal, escapedID)
-	viewURL := fmt.Sprintf("/view/%s/%s", escapedLocal, escapedID)
-
+	escLocal, escID := url.PathEscape(local), url.PathEscape(msg.ID)
 	attachments := make([]AttachmentMeta, 0, len(parsed.Attachments))
 	for i, att := range parsed.Attachments {
 		attachments = append(attachments, AttachmentMeta{
-			Index:       i,
-			Filename:    att.Filename,
-			ContentType: att.ContentType,
-			Size:        len(att.Data),
-			SizeText:    formatFileSize(len(att.Data)),
-			Inline:      att.Inline,
-			URL:         fmt.Sprintf("/api/messages/%s/%s/attachments/%d", escapedLocal, escapedID, i),
+			Index: i, Filename: att.Filename, ContentType: att.ContentType,
+			Size: len(att.Data), SizeText: formatFileSize(len(att.Data)), Inline: att.Inline,
+			URL: fmt.Sprintf("/api/messages/%s/%s/attachments/%d", escLocal, escID, i),
 		})
 	}
 
 	detail := MessageDetail{
-		Message:     msg,
-		To:          to,
-		ReplyTo:     headers["Reply-To"],
-		MessageID:   headers["Message-Id"],
-		TextContent: textContent,
-		Attachments: attachments,
-		RawURL:      rawURL,
-		ViewURL:     viewURL,
+		Message: msg, To: to, ReplyTo: headers["Reply-To"], MessageID: headers["Message-Id"],
+		TextContent: textContent, Attachments: attachments,
+		RawURL:  fmt.Sprintf("/api/messages/%s/%s?format=raw", escLocal, escID),
+		ViewURL: fmt.Sprintf("/view/%s/%s", escLocal, escID),
 	}
-
 	if parsed.HTML != "" {
-		htmlWithCID := embedCIDImages(parsed.HTML, parsed.Attachments)
-		detail.HasExternalImages = externalImgRefRe.MatchString(htmlWithCID)
-		detail.HTML = injectHTMLSafety(htmlWithCID, false, false)
-		detail.HTMLDark = injectHTMLSafety(htmlWithCID, false, true)
+		htmlCID := embedCIDImages(parsed.HTML, parsed.Attachments)
+		detail.HasExternalImages = externalImgRefRe.MatchString(htmlCID)
+		detail.HTML = injectHTMLSafety(htmlCID, false, false)
+		detail.HTMLDark = injectHTMLSafety(htmlCID, false, true)
 		if detail.HasExternalImages {
-			detail.HTMLExternal = injectHTMLSafety(htmlWithCID, true, false)
-			detail.HTMLExternalDark = injectHTMLSafety(htmlWithCID, true, true)
+			detail.HTMLExternal = injectHTMLSafety(htmlCID, true, false)
+			detail.HTMLExternalDark = injectHTMLSafety(htmlCID, true, true)
 		}
 		detail.HasHTML = true
 	}
-
 	return detail
 }
 
 func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 	detail := buildMessageDetail(msg, local, domain)
-
 	tplBytes, err := webFS.ReadFile("web/detail.html")
 	if err != nil {
 		return "<!doctype html><meta charset=\"utf-8\"><title>Error</title><p>Template unavailable</p>"
 	}
-
-	subject := detail.Subject
+	subject, from := detail.Subject, detail.From
 	if subject == "" {
 		subject = "(无主题)"
 	}
-	from := detail.From
 	if from == "" {
 		from = "(未知发件人)"
 	}
@@ -150,10 +128,9 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 	if to == "" {
 		to = detail.Address
 	}
-
 	forwardedFrom := ""
 	if detail.ForwardedFrom != "" {
-		forwardedFrom = `<span class="meta-label">转发自</span><span id="forwarded-from-value" class="meta-value">` + escapeHTML(detail.ForwardedFrom) + `</span>`
+		forwardedFrom = `<span class="meta-label">转发自</span><span id="forwarded-from-value" class="meta-value">` + html.EscapeString(detail.ForwardedFrom) + `</span>`
 	}
 
 	activeView := "raw"
@@ -164,75 +141,42 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 		activeView = "html"
 	}
 
-	var tabs strings.Builder
-	var views strings.Builder
+	var tabs, views strings.Builder
 	addTab := func(name, label string) {
-		selected := activeView == name
-		activeClass := ""
-		tabIndex := "-1"
-		if selected {
-			activeClass = " active"
-			tabIndex = "0"
+		sel, cls, ti := activeView == name, "", "-1"
+		if sel {
+			cls, ti = " active", "0"
 		}
-		fmt.Fprintf(
-			&tabs,
-			`<button type="button" id="tab-%s" role="tab" aria-selected="%t" aria-controls="view-%s" tabindex="%s" class="view-tab%s" data-view="%s">%s</button>`,
-			name, selected, name, tabIndex, activeClass, name, label,
-		)
+		fmt.Fprintf(&tabs, `<button type="button" id="tab-%s" role="tab" aria-selected="%t" aria-controls="view-%s" tabindex="%s" class="view-tab%s" data-view="%s">%s</button>`,
+			name, sel, name, ti, cls, name, label)
+	}
+	activeCls := func(name string) string {
+		if activeView == name {
+			return " active"
+		}
+		return ""
 	}
 
-	variants := htmlVariantsPayload{}
+	var variants htmlVariantsPayload
 	if detail.HTML != "" {
 		addTab("html", "HTML 正文")
-		activeClass := ""
-		if activeView == "html" {
-			activeClass = " active"
-		}
-		variants = htmlVariantsPayload{
-			Light:        detail.HTML,
-			Dark:         detail.HTMLDark,
-			External:     detail.HTMLExternal,
-			ExternalDark: detail.HTMLExternalDark,
-		}
-		fmt.Fprintf(
-			&views,
-			`<section id="view-html" role="tabpanel" aria-labelledby="tab-html" aria-hidden="%t" class="message-view%s"><iframe id="html-frame" title="HTML 邮件正文" srcdoc="%s" sandbox=""></iframe></section>`,
-			activeView != "html", activeClass, escapeHTMLAttr(detail.HTML),
-		)
+		variants = htmlVariantsPayload{Light: detail.HTML, Dark: detail.HTMLDark, External: detail.HTMLExternal, ExternalDark: detail.HTMLExternalDark}
+		fmt.Fprintf(&views, `<section id="view-html" role="tabpanel" aria-labelledby="tab-html" aria-hidden="%t" class="message-view%s"><iframe id="html-frame" title="HTML 邮件正文" srcdoc="%s" sandbox=""></iframe></section>`,
+			activeView != "html", activeCls("html"), escapeHTMLAttr(detail.HTML))
 	}
-
 	if detail.TextContent != "" {
 		addTab("text", "纯文本")
-		activeClass := ""
-		if activeView == "text" {
-			activeClass = " active"
-		}
-		fmt.Fprintf(
-			&views,
-			`<section id="view-text" role="tabpanel" aria-labelledby="tab-text" aria-hidden="%t" class="message-view%s"><pre id="plain-content" class="text-content">%s</pre></section>`,
-			activeView != "text", activeClass, escapeHTML(detail.TextContent),
-		)
+		fmt.Fprintf(&views, `<section id="view-text" role="tabpanel" aria-labelledby="tab-text" aria-hidden="%t" class="message-view%s"><pre id="plain-content" class="text-content">%s</pre></section>`,
+			activeView != "text", activeCls("text"), html.EscapeString(detail.TextContent))
 	}
-
 	addTab("raw", "原始邮件")
-	rawClass := ""
-	if activeView == "raw" {
-		rawClass = " active"
-	}
-	fmt.Fprintf(
-		&views,
-		`<section id="view-raw" role="tabpanel" aria-labelledby="tab-raw" aria-hidden="%t" class="message-view%s"><pre id="raw-content" class="text-content raw-content" data-url="%s">切换到此标签后加载原始邮件…</pre></section>`,
-		activeView != "raw", rawClass, escapeHTMLAttr(detail.RawURL),
-	)
+	fmt.Fprintf(&views, `<section id="view-raw" role="tabpanel" aria-labelledby="tab-raw" aria-hidden="%t" class="message-view%s"><pre id="raw-content" class="text-content raw-content" data-url="%s">切换到此标签后加载原始邮件…</pre></section>`,
+		activeView != "raw", activeCls("raw"), escapeHTMLAttr(detail.RawURL))
 
 	verification := ""
 	if detail.VerificationCode != "" {
-		verification = fmt.Sprintf(
-			`<button type="button" class="code-chip" data-copy-target="verification-code"><span class="code-chip-label">验证码</span><strong id="verification-code">%s</strong><span class="code-chip-hint">点击复制</span></button>`,
-			escapeHTML(detail.VerificationCode),
-		)
+		verification = fmt.Sprintf(`<button type="button" class="code-chip" data-copy-target="verification-code"><span class="code-chip-label">验证码</span><strong id="verification-code">%s</strong><span class="code-chip-hint">点击复制</span></button>`, html.EscapeString(detail.VerificationCode))
 	}
-
 	attachmentsHTML := ""
 	if len(detail.Attachments) > 0 {
 		var items strings.Builder
@@ -241,26 +185,18 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 			if strings.HasPrefix(att.ContentType, "image/") {
 				kind = "图片"
 			}
-			fmt.Fprintf(
-				&items,
-				`<a class="attachment-item" href="%s" download><span class="attachment-icon" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span><span class="attachment-info"><strong>%s</strong><small>%s · %s</small></span><span class="attachment-download">↓</span></a>`,
-				escapeHTMLAttr(att.URL), escapeHTML(att.Filename), kind, escapeHTML(att.SizeText),
-			)
+			fmt.Fprintf(&items, `<a class="attachment-item" href="%s" download><span class="attachment-icon" aria-hidden="true">📎</span><span class="attachment-info"><strong>%s</strong><small>%s · %s</small></span><span class="attachment-download">↓</span></a>`,
+				escapeHTMLAttr(att.URL), html.EscapeString(att.Filename), kind, html.EscapeString(att.SizeText))
 		}
-		attachmentsHTML = fmt.Sprintf(
-			`<section class="attachments-box"><div class="attachment-list">%s</div></section>`,
-			items.String(),
-		)
+		attachmentsHTML = `<section class="attachments-box"><div class="attachment-list">` + items.String() + `</div></section>`
 	}
 
-	externalImageBar := ""
+	extBar, htmlToggle := "", ""
 	if detail.HasExternalImages {
-		externalImageBar = `<div id="external-image-bar" class="external-image-bar"><span>已拦截外部图片，以保护发件追踪隐私</span><button type="button" id="toggle-external-images" class="btn btn-sm btn-secondary">加载外部图片</button></div>`
+		extBar = `<div id="external-image-bar" class="external-image-bar"><span>已拦截外部图片，以保护发件追踪隐私</span><button type="button" id="toggle-external-images" class="btn btn-sm btn-secondary">加载外部图片</button></div>`
 	}
-
-	htmlModeToggle := ""
 	if detail.HTML != "" {
-		htmlModeToggle = `<button type="button" id="toggle-html-mode" class="btn btn-sm btn-ghost" title="切换邮件正文画布亮/暗模式">暗色护眼</button>`
+		htmlToggle = `<button type="button" id="toggle-html-mode" class="btn btn-sm btn-ghost" title="切换邮件正文画布亮/暗模式">暗色护眼</button>`
 	}
 
 	var variantsBuf bytes.Buffer
@@ -269,137 +205,60 @@ func renderMessageDetailPage(msg storage.Message, local, domain string) string {
 	_ = enc.Encode(variants)
 
 	return strings.NewReplacer(
-		"{{TITLE}}", escapeHTML(subject),
-		"{{LOCAL}}", escapeHTMLAttr(url.QueryEscape(local)),
-		"{{SUBJECT}}", escapeHTML(subject),
-		"{{FROM}}", escapeHTML(from),
-		"{{TO}}", escapeHTML(to),
-		"{{FORWARDED_FROM}}", forwardedFrom,
-		"{{TIME}}", detail.CreatedAt.Format("2006-01-02 15:04:05"),
-		"{{VERIFICATION}}", verification,
-		"{{ATTACHMENTS}}", attachmentsHTML,
-		"{{EXTERNAL_IMAGE_BAR}}", externalImageBar,
-		"{{HTML_MODE_TOGGLE}}", htmlModeToggle,
-		"{{TABS}}", tabs.String(),
-		"{{VIEWS}}", views.String(),
-		"{{RAW_URL}}", escapeHTMLAttr(detail.RawURL),
-		"{{HTML_VARIANTS_JSON}}", strings.TrimSpace(variantsBuf.String()),
+		"{{TITLE}}", html.EscapeString(subject), "{{LOCAL}}", escapeHTMLAttr(url.QueryEscape(local)),
+		"{{SUBJECT}}", html.EscapeString(subject), "{{FROM}}", html.EscapeString(from),
+		"{{TO}}", html.EscapeString(to), "{{FORWARDED_FROM}}", forwardedFrom,
+		"{{TIME}}", detail.CreatedAt.Format("2006-01-02 15:04:05"), "{{VERIFICATION}}", verification,
+		"{{ATTACHMENTS}}", attachmentsHTML, "{{EXTERNAL_IMAGE_BAR}}", extBar,
+		"{{HTML_MODE_TOGGLE}}", htmlToggle, "{{TABS}}", tabs.String(), "{{VIEWS}}", views.String(),
+		"{{RAW_URL}}", escapeHTMLAttr(detail.RawURL), "{{HTML_VARIANTS_JSON}}", strings.TrimSpace(variantsBuf.String()),
 	).Replace(string(tplBytes))
 }
 
 func embedCIDImages(htmlContent string, attachments []mailutil.Attachment) string {
-	for _, attachment := range attachments {
-		if attachment.ContentID == "" || !strings.HasPrefix(attachment.ContentType, "image/") || len(attachment.Data) > 5*1024*1024 {
+	for _, att := range attachments {
+		if att.ContentID == "" || !strings.HasPrefix(att.ContentType, "image/") || len(att.Data) > 5<<20 {
 			continue
 		}
-		dataURI := "data:" + attachment.ContentType + ";base64," + base64.StdEncoding.EncodeToString(attachment.Data)
-		pattern := regexp.MustCompile(`(?i)cid:` + regexp.QuoteMeta(attachment.ContentID))
-		htmlContent = pattern.ReplaceAllLiteralString(htmlContent, dataURI)
+		dataURI := "data:" + att.ContentType + ";base64," + base64.StdEncoding.EncodeToString(att.Data)
+		htmlContent = regexp.MustCompile(`(?i)cid:`+regexp.QuoteMeta(att.ContentID)).ReplaceAllLiteralString(htmlContent, dataURI)
 	}
 	return htmlContent
 }
 
-// injectHTMLSafety injects an unbypassable Content-Security-Policy meta tag and
-// readable presentation styles into email HTML using case-insensitive tag lookup.
 func injectHTMLSafety(htmlContent string, allowExternalImages, darkMode bool) string {
-	cleaned := cspMetaRe.ReplaceAllString(htmlContent, "")
-	cleaned = baseTagRe.ReplaceAllString(cleaned, "")
-
-	imgSrc := "data:"
-	hideExternalCSS := `img[src^="http://"], img[src^="https://"], img[src^="//"] { display: none !important; }`
+	cleaned := baseTagRe.ReplaceAllString(cspMetaRe.ReplaceAllString(htmlContent, ""), "")
+	imgSrc, hideCSS := "data:", `img[src^="http://"],img[src^="https://"],img[src^="//"]{display:none!important}`
 	if allowExternalImages {
-		imgSrc = "data: https: http:"
-		hideExternalCSS = ""
+		imgSrc, hideCSS = "data: https: http:", ""
 	}
-
-	cspMeta := fmt.Sprintf(
-		`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src %s; style-src 'unsafe-inline'; font-src data:">`,
-		imgSrc,
-	)
-
-	var themeCSS string
+	cspMeta := fmt.Sprintf(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src %s; style-src 'unsafe-inline'; font-src data:">`, imgSrc)
+	modeCSS := `:root{color-scheme: light}html,body{background:#fff;color:#2c2c30}a{color:#5b7aa6}`
 	if darkMode {
-		themeCSS = `<style>
-:root { color-scheme: dark; }
-html, body {
-  background-color: #1b1d21 !important;
-  color: #e4e6eb !important;
-  margin: 0;
-  padding: 18px 20px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-body, div, section, article, main, header, footer, table, tr, td, th, p, span, li, h1, h2, h3, h4, h5, h6 {
-  background-color: transparent !important;
-  color: #e4e6eb !important;
-  border-color: rgba(255, 255, 255, 0.09) !important;
-}
-a { color: #89a8d0 !important; text-decoration: underline; }
-pre, code {
-  background: rgba(255, 255, 255, 0.055) !important;
-  color: #e4e6eb !important;
-  border-radius: 6px;
-  padding: 2px 6px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-img { max-width: 100%; height: auto; border-radius: 4px; }
-table { max-width: 100%; border-collapse: collapse; }
-` + hideExternalCSS + `
-</style>`
-	} else {
-		themeCSS = `<style>
-:root { color-scheme: light; }
-html, body {
-  background-color: #ffffff;
-  color: #2c2c30;
-  margin: 0;
-  padding: 18px 20px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-a { color: #5b7aa6; }
-img { max-width: 100%; height: auto; }
-table { max-width: 100%; }
-pre, code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  max-width: 100%;
-  overflow-x: auto;
-}
-` + hideExternalCSS + `
-</style>`
+		modeCSS = `:root{color-scheme: dark}html,body{background:#1b1d21!important;color:#e4e6eb!important}body,div,section,article,main,header,footer,table,tr,td,th,p,span,li,h1,h2,h3,h4,h5,h6{background:transparent!important;color:#e4e6eb!important;border-color:rgba(255,255,255,.09)!important}a{color:#89a8d0!important}pre,code{background:rgba(255,255,255,.055)!important;color:#e4e6eb!important;border-radius:6px;padding:2px 6px}img{border-radius:4px}table{border-collapse:collapse}`
 	}
-
-	injection := cspMeta + "\n" + themeCSS + "\n"
-
+	baseCSS := `html,body{margin:0;padding:18px 20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.65;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;max-width:100%;overflow-x:auto}`
+	inj := cspMeta + "\n<style>\n" + modeCSS + baseCSS + hideCSS + "\n</style>\n"
 	if loc := headCloseRe.FindStringIndex(cleaned); loc != nil {
-		return cleaned[:loc[0]] + injection + cleaned[loc[0]:]
+		return cleaned[:loc[0]] + inj + cleaned[loc[0]:]
 	}
 	if loc := bodyOpenRe.FindStringIndex(cleaned); loc != nil {
-		return cleaned[:loc[0]] + injection + cleaned[loc[0]:]
+		return cleaned[:loc[0]] + inj + cleaned[loc[0]:]
 	}
-	return injection + cleaned
+	return inj + cleaned
 }
 
 func formatFileSize(size int) string {
-	const unit = 1024
-	if size < unit {
+	const u = 1024
+	if size < u {
 		return fmt.Sprintf("%d B", size)
 	}
-	if size < unit*unit {
-		return fmt.Sprintf("%.1f KB", float64(size)/unit)
+	if size < u*u {
+		return fmt.Sprintf("%.1f KB", float64(size)/u)
 	}
-	return fmt.Sprintf("%.1f MB", float64(size)/(unit*unit))
-}
-
-func escapeHTML(s string) string {
-	return html.EscapeString(s)
+	return fmt.Sprintf("%.1f MB", float64(size)/(u*u))
 }
 
 func escapeHTMLAttr(s string) string {
-	s = html.EscapeString(s)
-	s = strings.ReplaceAll(s, "\n", "&#10;")
-	s = strings.ReplaceAll(s, "\r", "&#13;")
-	return s
+	return strings.NewReplacer("\n", "&#10;", "\r", "&#13;").Replace(html.EscapeString(s))
 }

@@ -1,85 +1,46 @@
 (function () {
   'use strict';
 
-  let rawLoaded = false;
-  let darkMode = document.documentElement.dataset.theme === 'dark';
-  let modeOverridden = false;
-  let allowExternal = false;
-  let toastTimer = null;
+  const $ = (id) => document.getElementById(id);
+  let rawLoaded = false, darkMode = document.documentElement.dataset.theme === 'dark', allowExternal = false, toastTimer = null;
+  let variants = {};
+  try { variants = JSON.parse($('html-variants')?.textContent || '{}') || {}; } catch (_) {}
 
-  function loadVariants() {
-    const el = document.getElementById('html-variants');
-    if (!el) return {};
-    try {
-      return JSON.parse(el.textContent || '{}') || {};
-    } catch (_) {
-      return {};
+  const syncTheme = () => {
+    const dark = document.documentElement.dataset.theme === 'dark';
+    if ($('theme-icon-sun')) $('theme-icon-sun').hidden = !dark;
+    if ($('theme-icon-moon')) $('theme-icon-moon').hidden = dark;
+  };
+  const showToast = (msg) => {
+    const t = $('toast');
+    if (!t) return;
+    clearTimeout(toastTimer);
+    t.textContent = msg;
+    t.classList.add('show');
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2000);
+  };
+  async function copyEl(id) {
+    const v = $(id)?.textContent.trim();
+    if (!v) return;
+    try { await navigator.clipboard.writeText(v); } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = v; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;opacity:0';
+      document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
     }
+    showToast('已复制：' + v);
   }
-
-  const variants = loadVariants();
-
-  function syncThemeIcons() {
-    const isDark = document.documentElement.dataset.theme === 'dark';
-    const sun = document.getElementById('theme-icon-sun');
-    const moon = document.getElementById('theme-icon-moon');
-    if (sun) sun.hidden = !isDark;
-    if (moon) moon.hidden = isDark;
-  }
-
-  function showToast(message) {
-    const toast = document.getElementById('toast');
-    if (!toast) return;
-    if (toastTimer) {
-      clearTimeout(toastTimer);
-      toastTimer = null;
-    }
-    toast.textContent = message;
-    toast.classList.add('show');
-    toastTimer = setTimeout(function () {
-      toast.classList.remove('show');
-      toastTimer = null;
-    }, 2000);
-  }
-
-  async function copyElement(id) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const value = el.textContent.trim();
-    try {
-      await navigator.clipboard.writeText(value);
-      showToast('已复制：' + value);
-    } catch (_) {
-      const area = document.createElement('textarea');
-      area.value = value;
-      area.setAttribute('readonly', '');
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand('copy');
-      area.remove();
-      showToast('已复制：' + value);
-    }
-  }
-
   async function switchView(name) {
-    document.querySelectorAll('.view-tab').forEach(function (tab) {
-      const active = tab.dataset.view === name;
-      tab.classList.toggle('active', active);
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
+    document.querySelectorAll('.view-tab').forEach((t) => {
+      const on = t.dataset.view === name;
+      t.classList.toggle('active', on); t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1;
     });
-    document.querySelectorAll('.message-view').forEach(function (view) {
-      const active = view.id === 'view-' + name;
-      view.classList.toggle('active', active);
-      view.setAttribute('aria-hidden', String(!active));
+    document.querySelectorAll('.message-view').forEach((v) => {
+      const on = v.id === 'view-' + name;
+      v.classList.toggle('active', on); v.setAttribute('aria-hidden', String(!on));
     });
-    const modeBtn = document.getElementById('toggle-html-mode');
-    if (modeBtn) modeBtn.hidden = name !== 'html';
-
+    if ($('toggle-html-mode')) $('toggle-html-mode').hidden = name !== 'html';
     if (name === 'raw' && !rawLoaded) {
-      const target = document.getElementById('raw-content');
+      const target = $('raw-content');
       if (!target) return;
       target.textContent = '正在加载原始邮件…';
       try {
@@ -87,101 +48,45 @@
         if (!res.ok) throw new Error('HTTP ' + res.status);
         target.textContent = await res.text();
         rawLoaded = true;
-      } catch (err) {
-        target.textContent = '原始邮件加载失败：' + err.message;
-      }
+      } catch (e) { target.textContent = '原始邮件加载失败：' + e.message; }
     }
   }
-
-  function applyIframeVariant() {
-    const frame = document.getElementById('html-frame');
-    if (!frame) return;
-    let html = variants.light || '';
-    if (allowExternal) {
-      html = darkMode
-        ? (variants.externalDark || variants.dark || variants.light || '')
-        : (variants.external || variants.light || '');
-    } else {
-      html = darkMode ? (variants.dark || variants.light || '') : (variants.light || '');
-    }
-    if (html) {
-      frame.setAttribute('sandbox', '');
-      frame.srcdoc = html;
-    }
-    const modeBtn = document.getElementById('toggle-html-mode');
-    if (modeBtn) modeBtn.textContent = darkMode ? '原色信纸' : '暗色护眼';
+  function applyIframe() {
+    const f = $('html-frame');
+    if (!f) return;
+    const html = allowExternal
+      ? (darkMode ? (variants.externalDark || variants.dark || variants.light) : (variants.external || variants.light))
+      : (darkMode ? (variants.dark || variants.light) : variants.light);
+    if (html) { f.setAttribute('sandbox', ''); f.srcdoc = html; }
+    if ($('toggle-html-mode')) $('toggle-html-mode').textContent = darkMode ? '原色信纸' : '暗色护眼';
   }
 
-  document.addEventListener('DOMContentLoaded', function () {
+  document.addEventListener('DOMContentLoaded', () => {
     darkMode = document.documentElement.dataset.theme === 'dark';
-    syncThemeIcons();
-    if (darkMode && variants.dark) {
-      applyIframeVariant();
-    }
-
-    const themeBtn = document.getElementById('theme-toggle');
-    if (themeBtn) {
-      themeBtn.addEventListener('click', function () {
-        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-        document.documentElement.dataset.theme = next;
-        try { localStorage.setItem('tm_theme', next); } catch (_) {}
-        syncThemeIcons();
-        modeOverridden = false;
-        darkMode = next === 'dark';
-        applyIframeVariant();
-      });
-    }
-
-    document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        copyElement(btn.dataset.copyTarget);
-      });
+    syncTheme();
+    if (darkMode && variants.dark) applyIframe();
+    $('theme-toggle')?.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem('tm_theme', next); } catch (_) {}
+      syncTheme(); darkMode = next === 'dark'; applyIframe();
     });
-
-    document.querySelectorAll('.view-tab').forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        switchView(tab.dataset.view);
-      });
+    document.querySelectorAll('[data-copy-target]').forEach((b) => b.addEventListener('click', () => copyEl(b.dataset.copyTarget)));
+    document.querySelectorAll('.view-tab').forEach((t) => t.addEventListener('click', () => switchView(t.dataset.view)));
+    document.querySelector('.view-tabs')?.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const tabs = [...document.querySelectorAll('.view-tab')];
+      let i = Math.max(0, tabs.indexOf(document.activeElement));
+      i = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length;
+      switchView(tabs[i].dataset.view); tabs[i].focus();
     });
-
-    const tabsContainer = document.querySelector('.view-tabs');
-    if (tabsContainer) {
-      tabsContainer.addEventListener('keydown', function (event) {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault();
-        const tabs = Array.from(document.querySelectorAll('.view-tab'));
-        const current = tabs.indexOf(document.activeElement);
-        let next = current < 0 ? 0 : current;
-        if (event.key === 'Home') next = 0;
-        else if (event.key === 'End') next = tabs.length - 1;
-        else if (event.key === 'ArrowLeft') next = (next - 1 + tabs.length) % tabs.length;
-        else if (event.key === 'ArrowRight') next = (next + 1) % tabs.length;
-        switchView(tabs[next].dataset.view);
-        tabs[next].focus();
-      });
-    }
-
-    const modeBtn = document.getElementById('toggle-html-mode');
-    if (modeBtn) {
-      modeBtn.addEventListener('click', function () {
-        darkMode = !darkMode;
-        modeOverridden = true;
-        applyIframeVariant();
-      });
-    }
-
-    const extBtn = document.getElementById('toggle-external-images');
-    if (extBtn) {
-      extBtn.addEventListener('click', function () {
-        allowExternal = !allowExternal;
-        extBtn.textContent = allowExternal ? '重新拦截' : '加载外部图片';
-        applyIframeVariant();
-      });
-    }
-
-    const activeTab = document.querySelector('.view-tab.active');
-    if (activeTab && activeTab.dataset.view === 'raw') {
-      switchView('raw');
-    }
+    $('toggle-html-mode')?.addEventListener('click', () => { darkMode = !darkMode; applyIframe(); });
+    $('toggle-external-images')?.addEventListener('click', () => {
+      allowExternal = !allowExternal;
+      $('toggle-external-images').textContent = allowExternal ? '重新拦截' : '加载外部图片';
+      applyIframe();
+    });
+    if (document.querySelector('.view-tab.active')?.dataset.view === 'raw') switchView('raw');
   });
 })();

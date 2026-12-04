@@ -20,86 +20,59 @@ import (
 )
 
 func main() {
-	httpAddr := getenv("HTTP_ADDR", ":8080")
-	smtpAddr := getenv("SMTP_ADDR", ":2525")
-	domain := getenv("DOMAIN", "tmp.local")
-
+	httpAddr, smtpAddr, domain := getenv("HTTP_ADDR", ":8080"), getenv("SMTP_ADDR", ":2525"), getenv("DOMAIN", "tmp.local")
 	ttlStr := getenv("MESSAGE_TTL", "30m")
 	ttl, err := time.ParseDuration(ttlStr)
 	if err != nil || ttl <= 0 {
 		log.Fatalf("invalid MESSAGE_TTL (%q): must be a positive duration", ttlStr)
 	}
 
-	maxMessages := getenvInt("MAX_MESSAGES", storage.DefaultMaxMessages)
-	maxStoreMB := getenvInt("MAX_STORE_MB", 256)
-	var maxBytes int64
-	if maxStoreMB > 0 {
-		maxBytes = int64(maxStoreMB) * 1024 * 1024
+	maxMessages := envInt("MAX_MESSAGES", storage.DefaultMaxMessages)
+	maxBytes := int64(envInt("MAX_STORE_MB", 256)) << 20
+	if maxBytes < 0 {
+		maxBytes = 0
 	}
 	store := storage.NewMemoryStoreWithLimits(ttl, maxMessages, maxBytes)
 
-	var tgNotifier *telegram.Dispatcher
-	tgToken := os.Getenv("TG_BOT_TOKEN")
-	tgChatID := os.Getenv("TG_CHAT_ID")
-	if (tgToken == "") != (tgChatID == "") {
-		log.Fatal("TG_BOT_TOKEN and TG_CHAT_ID must be configured together")
-	}
-	if tgToken != "" {
-		tgNotifier = telegram.NewDispatcher(tgToken, tgChatID)
-		log.Printf("Telegram forwarding enabled for chat %s", tgChatID)
-	}
-
 	var smtpSrv *smtpserver.Server
-	if tgNotifier != nil {
+	var tgNotifier *telegram.Dispatcher
+	if tgToken, tgChat := envPair("TG_BOT_TOKEN", "TG_CHAT_ID"); tgToken != "" {
+		tgNotifier = telegram.NewDispatcher(tgToken, tgChat)
+		log.Printf("Telegram forwarding enabled for chat %s", tgChat)
 		smtpSrv = smtpserver.NewServer(store, domain, tgNotifier)
 	} else {
 		smtpSrv = smtpserver.NewServer(store, domain)
 	}
 
-	tlsCert := os.Getenv("SMTP_TLS_CERT")
-	tlsKey := os.Getenv("SMTP_TLS_KEY")
-	if (tlsCert == "") != (tlsKey == "") {
-		log.Fatal("SMTP_TLS_CERT and SMTP_TLS_KEY must be configured together")
-	}
-	if tlsCert != "" {
-		cert, err := tls.LoadX509KeyPair(tlsCert, tlsKey)
+	if certFile, keyFile := envPair("SMTP_TLS_CERT", "SMTP_TLS_KEY"); certFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			log.Fatalf("load SMTP TLS keypair: %v", err)
 		}
-		smtpSrv.SetTLSConfig(&tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-		})
+		smtpSrv.SetTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 		log.Printf("SMTP STARTTLS enabled")
 	}
 
-	clientOpts := []smtpclient.Option{
-		smtpclient.WithLocalDeliver(smtpSrv.DeliverLocal),
-	}
+	clientOpts := []smtpclient.Option{smtpclient.WithLocalDeliver(smtpSrv.DeliverLocal)}
 	if relayHost := strings.TrimSpace(os.Getenv("RELAY_HOST")); relayHost != "" {
-		relayCfg := smtpclient.RelayConfig{
+		clientOpts = append(clientOpts, smtpclient.WithRelay(smtpclient.RelayConfig{
 			Host:               relayHost,
 			Port:               os.Getenv("RELAY_PORT"),
 			Username:           os.Getenv("RELAY_USER"),
 			Password:           os.Getenv("RELAY_PASS"),
-			UseTLS:             getenvBool("RELAY_TLS"),
-			InsecureSkipVerify: getenvBool("RELAY_INSECURE_SKIP_VERIFY"),
-		}
-		clientOpts = append(clientOpts, smtpclient.WithRelay(relayCfg))
+			UseTLS:             envBool("RELAY_TLS"),
+			InsecureSkipVerify: envBool("RELAY_INSECURE_SKIP_VERIFY"),
+		}))
 		log.Printf("Outbound SMTP relay enabled: %s", relayHost)
 	} else {
 		log.Printf("Outbound SMTP client enabled (direct MX + local loopback) for domain: %s", domain)
 	}
 
-	smtpClient := smtpclient.NewClient(domain, clientOpts...)
-
-	mux := httpapi.NewMux(store, domain, smtpClient)
 	httpSrv := &http.Server{
 		Addr:              httpAddr,
-		Handler:           mux,
+		Handler:           httpapi.NewMux(store, domain, smtpclient.NewClient(domain, clientOpts...)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      0, // Keep 0 so long-lived SSE streams are not terminated.
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -109,7 +82,6 @@ func main() {
 			log.Fatalf("http server: %v", err)
 		}
 	}()
-
 	go func() {
 		log.Printf("SMTP listening on %s for domain %s", smtpAddr, domain)
 		if err := smtpSrv.ListenAndServe(smtpAddr); err != nil {
@@ -139,7 +111,15 @@ func getenv(k, def string) string {
 	return def
 }
 
-func getenvInt(k string, def int) int {
+func envPair(a, b string) (string, string) {
+	va, vb := os.Getenv(a), os.Getenv(b)
+	if (va == "") != (vb == "") {
+		log.Fatalf("%s and %s must be configured together", a, b)
+	}
+	return va, vb
+}
+
+func envInt(k string, def int) int {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
 		return def
@@ -151,7 +131,10 @@ func getenvInt(k string, def int) int {
 	return n
 }
 
-func getenvBool(k string) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
-	return v == "1" || v == "true" || v == "yes"
+func envBool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }

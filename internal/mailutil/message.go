@@ -20,39 +20,34 @@ var (
 	nonContentHTML = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>`)
 	lineBreakHTML  = regexp.MustCompile(`(?i)</?(?:br|p|div|li|tr|h[1-6]|blockquote)\b[^>]*>`)
 	anyHTMLTag     = regexp.MustCompile(`(?s)<[^>]*>`)
-	emailAddress   = regexp.MustCompile("(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+	emailAddrRe    = regexp.MustCompile("(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 )
 
 type Attachment struct {
-	Filename    string
-	ContentType string
-	ContentID   string
-	Inline      bool
-	Data        []byte
+	Filename, ContentType, ContentID string
+	Inline                           bool
+	Data                             []byte
 }
 
 type ParsedMessage struct {
-	HTML        string
-	Text        string
+	HTML, Text  string
 	Headers     map[string]string
 	Attachments []Attachment
 }
 
-// ForwardedFrom returns the original recipient mailbox recorded by common
-// forwarding services. The current delivery address is excluded so ordinary
-// direct mail is not labelled as forwarded.
+// ForwardedFrom returns the original recipient mailbox recorded by common forwarding headers.
 func ForwardedFrom(raw []byte, currentAddress string) string {
 	msg, err := stdmail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return ""
 	}
 	current := comparableAddress(currentAddress)
-	for _, header := range []string{"X-Forwarded-For", "X-Original-To", "Original-Recipient", "X-Envelope-To", "Envelope-To", "Delivered-To"} {
-		for _, value := range msg.Header[textproto.CanonicalMIMEHeaderKey(header)] {
-			for _, candidate := range emailAddress.FindAllString(value, -1) {
-				candidate = strings.ToLower(strings.Trim(candidate, " <>\t\r\n"))
-				if candidate != "" && comparableAddress(candidate) != current {
-					return candidate
+	for _, h := range []string{"X-Forwarded-For", "X-Original-To", "Original-Recipient", "X-Envelope-To", "Envelope-To", "Delivered-To"} {
+		for _, v := range msg.Header[textproto.CanonicalMIMEHeaderKey(h)] {
+			for _, cand := range emailAddrRe.FindAllString(v, -1) {
+				cand = strings.ToLower(strings.Trim(cand, " <>\t\r\n"))
+				if cand != "" && comparableAddress(cand) != current {
+					return cand
 				}
 			}
 		}
@@ -60,16 +55,13 @@ func ForwardedFrom(raw []byte, currentAddress string) string {
 	return ""
 }
 
-func comparableAddress(address string) string {
-	address = strings.ToLower(strings.TrimSpace(address))
-	parts := strings.SplitN(address, "@", 2)
-	if len(parts) == 2 {
-		if plus := strings.IndexByte(parts[0], '+'); plus >= 0 {
-			parts[0] = parts[0][:plus]
-		}
-		return parts[0] + "@" + parts[1]
+func comparableAddress(addr string) string {
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	if local, dom, ok := strings.Cut(addr, "@"); ok {
+		local, _, _ = strings.Cut(local, "+")
+		return local + "@" + dom
 	}
-	return address
+	return addr
 }
 
 func ParseMessage(raw []byte) (ParsedMessage, error) {
@@ -82,22 +74,17 @@ func ParseMessage(raw []byte) (ParsedMessage, error) {
 		return result, err
 	}
 	decoder := NewWordDecoder()
-	for key := range msg.Header {
-		value := msg.Header.Get(key)
-		if decoded, decodeErr := decoder.DecodeHeader(value); decodeErr == nil {
-			value = decoded
+	for k := range msg.Header {
+		v := msg.Header.Get(k)
+		if dec, err := decoder.DecodeHeader(v); err == nil {
+			v = dec
 		}
-		result.Headers[key] = value
+		result.Headers[k] = v
 	}
-	if err := walkMIME(textproto.MIMEHeader(msg.Header), msg.Body, &result, decoder); err != nil {
-		return result, err
-	}
-	return result, nil
+	return result, walkMIME(textproto.MIMEHeader(msg.Header), msg.Body, &result, decoder)
 }
 
-// PlainText returns the most useful readable body in a parsed message.
-// HTML-only transactional emails are common, so HTML is converted when no
-// text/plain MIME part is available.
+// PlainText returns the best readable plain-text body, falling back to stripped HTML.
 func (m ParsedMessage) PlainText() string {
 	if text := cleanText(m.Text); text != "" {
 		return text
@@ -105,41 +92,35 @@ func (m ParsedMessage) PlainText() string {
 	if m.HTML == "" {
 		return ""
 	}
-	htmlBody := nonContentHTML.ReplaceAllString(m.HTML, "")
-	htmlBody = lineBreakHTML.ReplaceAllString(htmlBody, "\n")
-	htmlBody = anyHTMLTag.ReplaceAllString(htmlBody, "")
-	return cleanText(html.UnescapeString(htmlBody))
+	s := nonContentHTML.ReplaceAllString(m.HTML, "")
+	s = lineBreakHTML.ReplaceAllString(s, "\n")
+	return cleanText(html.UnescapeString(anyHTMLTag.ReplaceAllString(s, "")))
 }
 
 func cleanText(text string) string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	lines := strings.Split(text, "\n")
-	cleaned := make([]string, 0, len(lines))
-	lastBlank := true
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), "\n")
+	out, lastBlank := make([]string, 0, len(lines)), true
 	for _, line := range lines {
-		line = strings.Join(strings.Fields(line), " ")
-		if line == "" {
+		if line = strings.Join(strings.Fields(line), " "); line == "" {
 			if !lastBlank {
-				cleaned = append(cleaned, "")
+				out = append(out, "")
 			}
 			lastBlank = true
 			continue
 		}
-		cleaned = append(cleaned, line)
-		lastBlank = false
+		out, lastBlank = append(out, line), false
 	}
-	for len(cleaned) > 0 && cleaned[len(cleaned)-1] == "" {
-		cleaned = cleaned[:len(cleaned)-1]
+	for len(out) > 0 && out[len(out)-1] == "" {
+		out = out[:len(out)-1]
 	}
-	return strings.Join(cleaned, "\n")
+	return strings.Join(out, "\n")
 }
 
-func (m ParsedMessage) hasAnyContent() bool {
+func (m ParsedMessage) hasContent() bool {
 	return m.Text != "" || m.HTML != "" || len(m.Attachments) > 0
 }
 
-func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage, decoder *mime.WordDecoder) error {
+func walkMIME(header textproto.MIMEHeader, body io.Reader, res *ParsedMessage, dec *mime.WordDecoder) error {
 	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
 	if err != nil || mediaType == "" {
 		mediaType = "text/plain"
@@ -150,82 +131,72 @@ func walkMIME(header textproto.MIMEHeader, body io.Reader, result *ParsedMessage
 		if boundary == "" {
 			return fmt.Errorf("multipart message has no boundary")
 		}
-		reader := multipart.NewReader(body, boundary)
+		mr := multipart.NewReader(body, boundary)
 		for {
-			part, partErr := reader.NextPart()
-			if partErr == io.EOF {
+			part, pErr := mr.NextPart()
+			if pErr == io.EOF {
 				return nil
 			}
-			if partErr != nil {
-				// Preserve already-parsed body/attachments if trailing boundary is malformed.
-				if result.hasAnyContent() && (errors.Is(partErr, io.ErrUnexpectedEOF) || strings.Contains(partErr.Error(), "EOF")) {
+			if pErr != nil {
+				if res.hasContent() {
 					return nil
 				}
-				if result.hasAnyContent() {
-					return nil
-				}
-				return partErr
+				return pErr
 			}
-			if err := walkMIME(part.Header, part, result, decoder); err != nil {
-				_ = part.Close()
-				if result.hasAnyContent() {
+			err := walkMIME(part.Header, part, res, dec)
+			_ = part.Close()
+			if err != nil {
+				if res.hasContent() {
 					return nil
 				}
 				return err
 			}
-			_ = part.Close()
 		}
 	}
 
 	data, err := readDecodedTransfer(body, header.Get("Content-Transfer-Encoding"))
 	if err != nil {
-		if result.hasAnyContent() && errors.Is(err, io.ErrUnexpectedEOF) {
+		if res.hasContent() && errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil
 		}
 		return err
 	}
 
-	disposition, dispositionParams, _ := mime.ParseMediaType(header.Get("Content-Disposition"))
-	filename := dispositionParams["filename"]
+	disp, dispParams, _ := mime.ParseMediaType(header.Get("Content-Disposition"))
+	filename := dispParams["filename"]
 	if filename == "" {
 		filename = params["name"]
 	}
-	if decoded, decodeErr := decoder.DecodeHeader(filename); decodeErr == nil {
-		filename = decoded
+	if d, err := dec.DecodeHeader(filename); err == nil {
+		filename = d
 	}
-	contentID := strings.Trim(strings.TrimSpace(header.Get("Content-ID")), "<>")
-	isTextPart := mediaType == "text/plain" || mediaType == "text/html"
-	isAttachment := strings.EqualFold(disposition, "attachment") || filename != "" || contentID != "" || !isTextPart
-
-	if !isAttachment && isTextPart {
-		if csReader, csErr := DecodeCharset(params["charset"], bytes.NewReader(data)); csErr == nil {
-			if decoded, readErr := io.ReadAll(csReader); readErr == nil {
+	cid := strings.Trim(strings.TrimSpace(header.Get("Content-ID")), "<>")
+	isText := mediaType == "text/plain" || mediaType == "text/html"
+	if !strings.EqualFold(disp, "attachment") && filename == "" && cid == "" && isText {
+		if r, err := DecodeCharset(params["charset"], bytes.NewReader(data)); err == nil {
+			if decoded, err := io.ReadAll(r); err == nil {
 				data = decoded
 			}
 		}
-		if mediaType == "text/plain" && result.Text == "" {
-			result.Text = string(data)
-			return nil
-		}
-		if mediaType == "text/html" && result.HTML == "" {
-			result.HTML = string(data)
-			return nil
+		if mediaType == "text/plain" && res.Text == "" {
+			res.Text = string(data)
+		} else if mediaType == "text/html" && res.HTML == "" {
+			res.HTML = string(data)
 		}
 		return nil
 	}
 
-	if isAttachment {
-		if filename == "" {
-			filename = fallbackFilename(mediaType, len(result.Attachments)+1)
+	if filename == "" {
+		ext := ".bin"
+		if exts, err := mime.ExtensionsByType(mediaType); err == nil && len(exts) > 0 {
+			ext = exts[0]
 		}
-		result.Attachments = append(result.Attachments, Attachment{
-			Filename:    filename,
-			ContentType: mediaType,
-			ContentID:   contentID,
-			Inline:      strings.EqualFold(disposition, "inline") || contentID != "",
-			Data:        data,
-		})
+		filename = fmt.Sprintf("attachment-%d%s", len(res.Attachments)+1, ext)
 	}
+	res.Attachments = append(res.Attachments, Attachment{
+		Filename: filename, ContentType: mediaType, ContentID: cid,
+		Inline: strings.EqualFold(disp, "inline") || cid != "", Data: data,
+	})
 	return nil
 }
 
@@ -236,41 +207,29 @@ func readDecodedTransfer(body io.Reader, encoding string) ([]byte, error) {
 		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, err
 		}
-		var cleaned strings.Builder
-		cleaned.Grow(len(raw))
-		for _, b := range raw {
-			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-				continue
+		s := strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+				return -1
 			}
-			cleaned.WriteByte(b)
-		}
-		s := cleaned.String()
+			return r
+		}, string(raw))
 		if s == "" {
 			return nil, nil
 		}
-		if decoded, decErr := base64.StdEncoding.DecodeString(s); decErr == nil {
-			return decoded, nil
+		if d, err := base64.StdEncoding.DecodeString(s); err == nil {
+			return d, nil
 		}
-		unpadded := strings.TrimRight(s, "=")
-		if decoded, decErr := base64.RawStdEncoding.DecodeString(unpadded); decErr == nil {
-			return decoded, nil
+		if d, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "=")); err == nil {
+			return d, nil
 		}
 		return nil, base64.CorruptInputError(0)
 	case "quoted-printable":
 		data, err := io.ReadAll(quotedprintable.NewReader(body))
-		if err != nil && errors.Is(err, io.ErrUnexpectedEOF) && len(data) > 0 {
+		if errors.Is(err, io.ErrUnexpectedEOF) && len(data) > 0 {
 			return data, nil
 		}
 		return data, err
 	default:
 		return io.ReadAll(body)
 	}
-}
-
-func fallbackFilename(contentType string, index int) string {
-	extension := ".bin"
-	if extensions, err := mime.ExtensionsByType(contentType); err == nil && len(extensions) > 0 {
-		extension = extensions[0]
-	}
-	return fmt.Sprintf("attachment-%d%s", index, extension)
 }

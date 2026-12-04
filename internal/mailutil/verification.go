@@ -7,26 +7,22 @@ import (
 )
 
 var (
-	verificationLabelPattern     = regexp.MustCompile(`(?is)(?:验证码|校验码|动态码|安全码|登录码|confirm(?:ation)?\s+code|auth(?:entication)?\s+code|verification\s+code|security\s+code|one[- ]time\s+(?:password|code)|passcode|otp)`)
-	verificationCandidatePattern = regexp.MustCompile(`^[^0-9]{0,40}([0-9]{3,4}[- ][0-9]{3,4}|[0-9]{4,8})`)
+	verificationLabelRe = regexp.MustCompile(`(?is)(?:验证码|校验码|动态码|安全码|登录码|confirm(?:ation)?\s+code|auth(?:entication)?\s+code|verification\s+code|security\s+code|one[- ]time\s+(?:password|code)|passcode|otp)`)
+	verificationCandRe  = regexp.MustCompile(`^[^0-9]{0,40}([0-9]{3,4}[- ][0-9]{3,4}|[0-9]{4,8})`)
 )
 
-// FindVerificationCode returns a likely 4-8 digit verification code only when
-// it appears near an explicit verification-code label.
+// FindVerificationCode returns a likely 4-8 digit verification code near an explicit label.
 func FindVerificationCode(subject, body string) string {
 	text := subject + "\n" + body
-	labelMatches := verificationLabelPattern.FindAllStringIndex(text, -1)
-	for _, span := range labelMatches {
+	for _, span := range verificationLabelRe.FindAllStringIndex(text, -1) {
 		rest := text[span[1]:]
-		loc := verificationCandidatePattern.FindStringSubmatchIndex(rest)
+		loc := verificationCandRe.FindStringSubmatchIndex(rest)
 		if len(loc) < 4 {
 			continue
 		}
-		rawCode := rest[loc[2]:loc[3]]
-		afterIdx := loc[3]
+		rawCode, afterIdx := rest[loc[2]:loc[3]], loc[3]
 		if afterIdx < len(rest) {
 			next := rest[afterIdx]
-			// Reject 9+ digit sequences (e.g. order IDs or timestamps) and date/multi-part sequences like 2026-12-03.
 			if next >= '0' && next <= '9' {
 				continue
 			}
@@ -35,9 +31,8 @@ func FindVerificationCode(subject, body string) string {
 				continue
 			}
 		}
-		normalized := strings.NewReplacer("-", "", " ", "").Replace(rawCode)
-		if len(normalized) >= 4 && len(normalized) <= 8 {
-			return normalized
+		if code := strings.NewReplacer("-", "", " ", "").Replace(rawCode); len(code) >= 4 && len(code) <= 8 {
+			return code
 		}
 	}
 	return ""

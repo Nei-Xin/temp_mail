@@ -1,10 +1,10 @@
 package storage
 
 import (
+	"encoding/binary"
 	"fmt"
-	"math/big"
 	"sort"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -28,15 +28,13 @@ type Message struct {
 	AttachmentCount  int       `json:"attachmentCount"`
 	CreatedAt        time.Time `json:"createdAt"`
 	ExpiresAt        time.Time `json:"expiresAt"`
-	// Text contains the decoded plain-text body for internal integrations.
-	Text string `json:"-"`
-	// Raw MIME for full fetch.
-	Raw []byte `json:"-"`
+	Text             string    `json:"-"`
+	Raw              []byte    `json:"-"`
 }
 
 // Event describes real-time mailbox mutations pushed over SSE.
 type Event struct {
-	Type    string   `json:"type"` // "message", "delete", "clear"
+	Type    string   `json:"type"`
 	Message *Message `json:"message,omitempty"`
 	ID      string   `json:"id,omitempty"`
 }
@@ -62,7 +60,7 @@ type MemoryStore struct {
 	maxBytes       int64
 	totalMessages  int
 	totalBytes     int64
-	messages       map[string]map[string]Message // addr -> id -> message
+	messages       map[string]map[string]Message
 	addrLastActive map[string]time.Time
 	subs           map[string]map[chan Event]struct{}
 	closed         bool
@@ -76,59 +74,30 @@ func NewMemoryStore(ttl time.Duration) *MemoryStore {
 
 func NewMemoryStoreWithLimits(ttl time.Duration, maxMessages int, maxBytes int64) *MemoryStore {
 	ms := &MemoryStore{
-		ttl:            ttl,
-		maxMessages:    maxMessages,
-		maxBytes:       maxBytes,
-		messages:       make(map[string]map[string]Message),
-		addrLastActive: make(map[string]time.Time),
-		subs:           make(map[string]map[chan Event]struct{}),
-		stopCh:         make(chan struct{}),
+		ttl: ttl, maxMessages: maxMessages, maxBytes: maxBytes,
+		messages: make(map[string]map[string]Message), addrLastActive: make(map[string]time.Time),
+		subs: make(map[string]map[chan Event]struct{}), stopCh: make(chan struct{}),
 	}
 	go ms.gcLoop()
 	return ms
 }
 
-// uuidToBase36 converts a UUID to a base36 (lowercase) string with 8 characters.
 func uuidToBase36() string {
 	id := uuid.New()
-
-	var num big.Int
-	num.SetBytes(id[:])
-
-	const base36Chars = "0123456789abcdefghijklmnopqrstuvwxyz"
-	base := big.NewInt(36)
-
-	if num.Sign() == 0 {
-		return "00000000"
+	s := strconv.FormatUint(binary.BigEndian.Uint64(id[:8]), 36)
+	if len(s) >= 8 {
+		return s[:8]
 	}
-
-	var digits []byte
-	temp := new(big.Int).Set(&num)
-	zero := big.NewInt(0)
-	mod := new(big.Int)
-
-	for temp.Cmp(zero) > 0 {
-		temp.DivMod(temp, base, mod)
-		digits = append(digits, base36Chars[mod.Int64()])
-	}
-
-	var encoded strings.Builder
-	for i := len(digits) - 1; i >= 0; i-- {
-		encoded.WriteByte(digits[i])
-	}
-
-	result := encoded.String()
-	if len(result) > 8 {
-		return result[:8]
-	}
-	for len(result) < 8 {
-		result = "0" + result
-	}
-	return result
+	return stringsRepeatZero(8-len(s)) + s
 }
 
-func estimateMessageBytes(msg Message) int64 {
-	return int64(len(msg.Raw) + len(msg.Text) + len(msg.Subject) + len(msg.From) + len(msg.Snippet) + 512)
+func stringsRepeatZero(n int) string {
+	const zeros = "00000000"
+	return zeros[:n]
+}
+
+func estimateBytes(m Message) int64 {
+	return int64(len(m.Raw) + len(m.Text) + len(m.Subject) + len(m.From) + len(m.Snippet) + 512)
 }
 
 func (m *MemoryStore) CreateAddress(local string) string {
@@ -147,16 +116,15 @@ func (m *MemoryStore) CreateAddress(local string) string {
 func (m *MemoryStore) AddressExists(local string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, exists := m.messages[local]
-	return exists
+	_, ok := m.messages[local]
+	return ok
 }
 
 func (m *MemoryStore) Save(addr string, msg Message) (Message, error) {
-	msgBytes := estimateMessageBytes(msg)
+	msgBytes := estimateBytes(msg)
 	if m.maxBytes > 0 && msgBytes > m.maxBytes {
 		return Message{}, fmt.Errorf("message size (%d bytes) exceeds store limit (%d bytes)", msgBytes, m.maxBytes)
 	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -164,22 +132,15 @@ func (m *MemoryStore) Save(addr string, msg Message) (Message, error) {
 	if msg.ID == "" {
 		msg.ID = uuid.NewString()
 	}
-	msg.CreatedAt = now
-	msg.ExpiresAt = now.Add(m.ttl)
+	msg.CreatedAt, msg.ExpiresAt = now, now.Add(m.ttl)
 
-	if msgs, ok := m.messages[addr]; ok {
-		if prev, exists := msgs[msg.ID]; exists {
-			m.removeMessageLocked(addr, msg.ID, prev)
-		}
+	if prev, ok := m.messages[addr][msg.ID]; ok {
+		m.removeLocked(addr, msg.ID, prev)
 	}
-
-	if m.overLimitLocked(1, msgBytes) {
+	if m.overLimitLocked(msgBytes) {
 		m.purgeExpiredLocked(now)
 	}
-	for m.overLimitLocked(1, msgBytes) {
-		if !m.evictOldestLocked() {
-			break
-		}
+	for m.overLimitLocked(msgBytes) && m.evictOldestLocked() {
 	}
 
 	if _, ok := m.messages[addr]; !ok {
@@ -195,57 +156,41 @@ func (m *MemoryStore) Save(addr string, msg Message) (Message, error) {
 	return msg, nil
 }
 
-func (m *MemoryStore) overLimitLocked(addCount int, addBytes int64) bool {
-	if m.maxMessages > 0 && m.totalMessages+addCount > m.maxMessages {
-		return true
-	}
-	if m.maxBytes > 0 && m.totalBytes+addBytes > m.maxBytes {
-		return true
-	}
-	return false
+func (m *MemoryStore) overLimitLocked(addBytes int64) bool {
+	return (m.maxMessages > 0 && m.totalMessages+1 > m.maxMessages) ||
+		(m.maxBytes > 0 && m.totalBytes+addBytes > m.maxBytes)
 }
 
-func (m *MemoryStore) removeMessageLocked(addr, id string, msg Message) {
-	if msgs, ok := m.messages[addr]; ok {
-		delete(msgs, id)
-	}
+func (m *MemoryStore) removeLocked(addr, id string, msg Message) {
+	delete(m.messages[addr], id)
 	if m.totalMessages > 0 {
 		m.totalMessages--
 	}
-	m.totalBytes -= estimateMessageBytes(msg)
-	if m.totalBytes < 0 {
-		m.totalBytes = 0
-	}
+	m.totalBytes = max(0, m.totalBytes-estimateBytes(msg))
 }
 
 func (m *MemoryStore) evictOldestLocked() bool {
-	var oldestAddr string
-	var oldestID string
-	var oldestMsg Message
+	var oldAddr, oldID string
+	var oldMsg Message
 	found := false
-
 	for addr, msgs := range m.messages {
 		for id, msg := range msgs {
-			if !found || msg.CreatedAt.Before(oldestMsg.CreatedAt) {
-				oldestAddr = addr
-				oldestID = id
-				oldestMsg = msg
-				found = true
+			if !found || msg.CreatedAt.Before(oldMsg.CreatedAt) {
+				oldAddr, oldID, oldMsg, found = addr, id, msg, true
 			}
 		}
 	}
 	if !found {
 		return false
 	}
-	m.removeMessageLocked(oldestAddr, oldestID, oldestMsg)
+	m.removeLocked(oldAddr, oldID, oldMsg)
 	return true
 }
 
 func (m *MemoryStore) List(addr string) []Message {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	now := time.Now()
-	msgs := m.messages[addr]
+	now, msgs := time.Now(), m.messages[addr]
 	out := make([]Message, 0, len(msgs))
 	for _, msg := range msgs {
 		if !now.After(msg.ExpiresAt) {
@@ -264,11 +209,7 @@ func (m *MemoryStore) List(addr string) []Message {
 func (m *MemoryStore) Get(addr, id string) (Message, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	msgs, ok := m.messages[addr]
-	if !ok {
-		return Message{}, false
-	}
-	msg, ok := msgs[id]
+	msg, ok := m.messages[addr][id]
 	if !ok || time.Now().After(msg.ExpiresAt) {
 		return Message{}, false
 	}
@@ -278,15 +219,11 @@ func (m *MemoryStore) Get(addr, id string) (Message, bool) {
 func (m *MemoryStore) Delete(addr, id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	msgs, ok := m.messages[addr]
+	msg, ok := m.messages[addr][id]
 	if !ok {
 		return false
 	}
-	msg, ok := msgs[id]
-	if !ok {
-		return false
-	}
-	m.removeMessageLocked(addr, id, msg)
+	m.removeLocked(addr, id, msg)
 	m.publishLocked(addr, Event{Type: "delete", ID: id})
 	return true
 }
@@ -294,13 +231,13 @@ func (m *MemoryStore) Delete(addr, id string) bool {
 func (m *MemoryStore) Clear(addr string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	msgs, ok := m.messages[addr]
-	if !ok || len(msgs) == 0 {
+	msgs := m.messages[addr]
+	if len(msgs) == 0 {
 		return 0
 	}
 	deleted := len(msgs)
 	for id, msg := range msgs {
-		m.removeMessageLocked(addr, id, msg)
+		m.removeLocked(addr, id, msg)
 	}
 	m.addrLastActive[addr] = time.Now()
 	m.publishLocked(addr, Event{Type: "clear"})
@@ -323,19 +260,16 @@ func (m *MemoryStore) Subscribe(addr string) (<-chan Event, func()) {
 	m.addrLastActive[addr] = time.Now()
 
 	var once sync.Once
-	unsub := func() {
+	return ch, func() {
 		once.Do(func() {
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			if subs, ok := m.subs[addr]; ok {
-				delete(subs, ch)
-				if len(subs) == 0 {
-					delete(m.subs, addr)
-				}
+			delete(m.subs[addr], ch)
+			if len(m.subs[addr]) == 0 {
+				delete(m.subs, addr)
 			}
 		})
 	}
-	return ch, unsub
 }
 
 func (m *MemoryStore) publishLocked(addr string, ev Event) {
@@ -360,16 +294,11 @@ func (m *MemoryStore) purgeExpiredLocked(now time.Time) {
 	for addr, msgs := range m.messages {
 		for id, msg := range msgs {
 			if now.After(msg.ExpiresAt) {
-				m.removeMessageLocked(addr, id, msg)
+				m.removeLocked(addr, id, msg)
 			}
 		}
-		if len(msgs) == 0 {
-			// Keep recently active empty mailboxes until they have been idle for a full TTL.
-			if len(m.subs[addr]) > 0 {
-				continue
-			}
-			lastActive, ok := m.addrLastActive[addr]
-			if !ok || now.Sub(lastActive) > m.ttl {
+		if len(msgs) == 0 && len(m.subs[addr]) == 0 {
+			if last, ok := m.addrLastActive[addr]; !ok || now.Sub(last) > m.ttl {
 				delete(m.messages, addr)
 				delete(m.addrLastActive, addr)
 			}
@@ -380,13 +309,7 @@ func (m *MemoryStore) purgeExpiredLocked(now time.Time) {
 func (m *MemoryStore) TTL() time.Duration { return m.ttl }
 
 func (m *MemoryStore) gcLoop() {
-	interval := m.ttl / 2
-	if interval < 5*time.Second {
-		interval = 5 * time.Second
-	}
-	if interval > time.Minute {
-		interval = time.Minute
-	}
+	interval := min(max(m.ttl/2, 5*time.Second), time.Minute)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

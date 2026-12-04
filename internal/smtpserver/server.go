@@ -23,70 +23,21 @@ const (
 	defaultMaxRecipients   = 20
 )
 
-func (s *Server) DeliverLocal(local, envelopeFrom string, raw []byte) error {
-	norm := mailutil.NormalizeLocal(local)
-	if norm == "" {
-		return fmt.Errorf("invalid recipient local-part")
-	}
-	created := s.store.CreateAddress(norm)
-	return s.deliverToLocals([]string{created}, envelopeFrom, raw)
-}
-
-func (s *Server) deliverToLocals(locals []string, envelopeFrom string, raw []byte) error {
-	parsed, _ := mailutil.ParseMessage(raw)
-	subj := parsed.Headers["Subject"]
-	from := envelopeFrom
-	if headerFrom := parsed.Headers["From"]; headerFrom != "" {
-		from = headerFrom
-	}
-	plainText := parsed.PlainText()
-	snippet := mailutil.ExtractSnippet(plainText, 160)
-	code := mailutil.FindVerificationCode(subj, plainText)
-	hasHTML := strings.TrimSpace(parsed.HTML) != ""
-	attachmentCount := len(parsed.Attachments)
-
-	for _, local := range locals {
-		deliveryAddress := local
-		if s.domain != "" {
-			deliveryAddress = fmt.Sprintf("%s@%s", local, s.domain)
-		}
-		saved, saveErr := s.store.Save(local, storage.Message{
-			Address:          deliveryAddress,
-			From:             from,
-			ForwardedFrom:    mailutil.ForwardedFrom(raw, deliveryAddress),
-			Subject:          subj,
-			Snippet:          snippet,
-			VerificationCode: code,
-			HasHTML:          hasHTML,
-			AttachmentCount:  attachmentCount,
-			Text:             plainText,
-			Raw:              raw,
-		})
-		if saveErr != nil {
-			return saveErr
-		}
-		if s.notifier != nil {
-			s.notifier.Notify(saved)
-		}
-	}
-	return nil
+type MessageNotifier interface {
+	Notify(storage.Message)
 }
 
 type Server struct {
 	srv          *smtp.Server
 	store        storage.Store
 	notifier     MessageNotifier
+	domain       string
 	lnMu         sync.Mutex
 	ln           net.Listener
-	domain       string
 	open         atomic.Bool
 	dataMu       sync.Mutex
 	shuttingDown bool
 	wg           sync.WaitGroup
-}
-
-type MessageNotifier interface {
-	Notify(storage.Message)
 }
 
 func NewServer(store storage.Store, domain string, notifiers ...MessageNotifier) *Server {
@@ -94,27 +45,23 @@ func NewServer(store storage.Store, domain string, notifiers ...MessageNotifier)
 	if len(notifiers) > 0 {
 		notifier = notifiers[0]
 	}
-	srvWrapper := &Server{
-		store:    store,
-		notifier: notifier,
-		domain:   domain,
-	}
-	be := &backend{
-		server:   srvWrapper,
-		store:    store,
-		domain:   strings.ToLower(strings.TrimSpace(domain)),
-		notifier: notifier,
-	}
-	s := smtp.NewServer(be)
+	srv := &Server{store: store, notifier: notifier, domain: domain}
+	s := smtp.NewServer(srv)
 	s.Domain = domain
 	s.ReadTimeout = 30 * time.Second
 	s.WriteTimeout = 30 * time.Second
 	s.MaxMessageBytes = defaultMaxMessageBytes
 	s.MaxRecipients = defaultMaxRecipients
 	s.AllowInsecureAuth = true
-	srvWrapper.srv = s
-	return srvWrapper
+	srv.srv = s
+	return srv
 }
+
+func (s *Server) NewSession(_ *smtp.Conn) (smtp.Session, error) {
+	return &session{server: s, store: s.store, domain: strings.ToLower(strings.TrimSpace(s.domain)), notifier: s.notifier}, nil
+}
+
+func (s *Server) SetTLSConfig(cfg *tls.Config) { s.srv.TLSConfig = cfg }
 
 func (s *Server) ListenAndServe(addr string) error {
 	ln, err := net.Listen("tcp", addr)
@@ -129,19 +76,16 @@ func (s *Server) Serve(ln net.Listener) error {
 	s.ln = ln
 	s.open.Store(true)
 	s.lnMu.Unlock()
-
-	err := s.srv.Serve(ln)
-	if err != nil && !s.open.Load() {
-		return nil
+	if err := s.srv.Serve(ln); err != nil && s.open.Load() {
+		return err
 	}
-	return err
+	return nil
 }
 
 func (s *Server) Shutdown() error {
 	s.dataMu.Lock()
 	s.shuttingDown = true
 	s.dataMu.Unlock()
-
 	if s.open.Swap(false) {
 		s.lnMu.Lock()
 		ln := s.ln
@@ -155,8 +99,44 @@ func (s *Server) Shutdown() error {
 	return nil
 }
 
-func (s *Server) SetTLSConfig(cfg *tls.Config) {
-	s.srv.TLSConfig = cfg
+func (s *Server) DeliverLocal(local, envelopeFrom string, raw []byte) error {
+	norm := mailutil.NormalizeLocal(local)
+	if norm == "" {
+		return fmt.Errorf("invalid recipient local-part")
+	}
+	return s.deliverToLocals([]string{s.store.CreateAddress(norm)}, envelopeFrom, raw)
+}
+
+func (s *Server) deliverToLocals(locals []string, envelopeFrom string, raw []byte) error {
+	parsed, _ := mailutil.ParseMessage(raw)
+	subj, from := parsed.Headers["Subject"], envelopeFrom
+	if parsed.Headers["From"] != "" {
+		from = parsed.Headers["From"]
+	}
+	plainText := parsed.PlainText()
+	snippet := mailutil.ExtractSnippet(plainText, 160)
+	code := mailutil.FindVerificationCode(subj, plainText)
+	hasHTML := strings.TrimSpace(parsed.HTML) != ""
+
+	for _, local := range locals {
+		addr := local
+		if s.domain != "" {
+			addr = local + "@" + s.domain
+		}
+		saved, err := s.store.Save(local, storage.Message{
+			Address: addr, From: from, ForwardedFrom: mailutil.ForwardedFrom(raw, addr),
+			Subject: subj, Snippet: snippet, VerificationCode: code,
+			HasHTML: hasHTML, AttachmentCount: len(parsed.Attachments),
+			Text: plainText, Raw: raw,
+		})
+		if err != nil {
+			return err
+		}
+		if s.notifier != nil {
+			s.notifier.Notify(saved)
+		}
+	}
+	return nil
 }
 
 func (s *Server) trackDataStart() bool {
@@ -178,22 +158,6 @@ func (s *Server) trackDataDone() {
 	}
 }
 
-type backend struct {
-	server   *Server
-	store    storage.Store
-	domain   string
-	notifier MessageNotifier
-}
-
-func (b *backend) NewSession(_ *smtp.Conn) (smtp.Session, error) {
-	return &session{
-		server:   b.server,
-		store:    b.store,
-		domain:   b.domain,
-		notifier: b.notifier,
-	}, nil
-}
-
 type session struct {
 	server     *Server
 	store      storage.Store
@@ -204,26 +168,25 @@ type session struct {
 }
 
 func (s *session) AuthPlain(_, _ string) error { return nil }
-
+func (s *session) Logout() error               { return nil }
 func (s *session) Mail(from string, _ *smtp.MailOptions) error {
-	s.from = from
-	s.rcptLocals = nil
+	s.from, s.rcptLocals = from, nil
 	return nil
 }
+func (s *session) Reset() { s.from, s.rcptLocals = "", nil }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 	addrStr, err := parseRecipientAddress(to)
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(addrStr, "@", 2)
-	if len(parts) == 2 {
-		dom := strings.ToLower(strings.TrimSpace(parts[1]))
-		if s.domain != "" && dom != strings.ToLower(s.domain) {
+	localPart, dom, hasAt := strings.Cut(addrStr, "@")
+	if hasAt {
+		if dom = strings.ToLower(strings.TrimSpace(dom)); s.domain != "" && dom != strings.ToLower(s.domain) {
 			return fmt.Errorf("recipient domain not accepted: %s", dom)
 		}
 	}
-	local := mailutil.NormalizeLocal(parts[0])
+	local := mailutil.NormalizeLocal(localPart)
 	if local == "" {
 		return fmt.Errorf("invalid recipient local-part")
 	}
@@ -245,8 +208,7 @@ func parseRecipientAddress(to string) (string, error) {
 	if parsed, err := stdmail.ParseAddress(clean); err == nil {
 		return parsed.Address, nil
 	} else if !strings.Contains(clean, "@") {
-		bare := strings.Trim(clean, "<> \t\r\n")
-		if bare != "" {
+		if bare := strings.Trim(clean, "<> \t\r\n"); bare != "" {
 			return bare, nil
 		}
 		return "", err
@@ -264,24 +226,16 @@ func (s *session) Data(r io.Reader) error {
 	}
 	defer s.server.trackDataDone()
 
-	buf := new(bytes.Buffer)
-	if _, err := io.Copy(buf, io.LimitReader(r, defaultMaxMessageBytes+1)); err != nil {
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, io.LimitReader(r, defaultMaxMessageBytes+1)); err != nil {
 		return err
 	}
 	if buf.Len() > defaultMaxMessageBytes {
 		return fmt.Errorf("message exceeds maximum size (%d bytes)", defaultMaxMessageBytes)
 	}
-	raw := buf.Bytes()
-	if s.server != nil {
-		return s.server.deliverToLocals(s.rcptLocals, s.from, raw)
+	srv := s.server
+	if srv == nil {
+		srv = &Server{store: s.store, notifier: s.notifier, domain: s.domain}
 	}
-	tempSrv := &Server{store: s.store, notifier: s.notifier, domain: s.domain}
-	return tempSrv.deliverToLocals(s.rcptLocals, s.from, raw)
+	return srv.deliverToLocals(s.rcptLocals, s.from, buf.Bytes())
 }
-
-func (s *session) Reset() {
-	s.from = ""
-	s.rcptLocals = nil
-}
-
-func (s *session) Logout() error { return nil }
