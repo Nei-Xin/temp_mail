@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -98,11 +99,22 @@ func TestFormatMessageEscapesHTMLAndHighlightsCode(t *testing.T) {
 		From:          "<sender@example.net>",
 		ForwardedFrom: "original@example.org",
 		Subject:       "Your verification code",
-		Text:          "Code: 123456 & keep it private",
+		Text:          "Code:\u200b 123456\u200c & keep it private\u034f\n\n\n\nNext\ufeff\u00a0line",
 	})
-	for _, want := range []string{"&lt;sender@example.net&gt;", "<b>验证码</b>", "<code>123456</code>", "&amp; keep it private", "转发自", "original@example.org"} {
+	if !strings.HasPrefix(text, "✉️ <b>Your verification code</b>") {
+		t.Fatalf("expected subject hero prefix, got:\n%s", text)
+	}
+	for _, want := range []string{"&lt;sender@example.net&gt;", "<b>验证码</b>", "<code>123456</code>", "&amp; keep it private", "转发自", "original@example.org", "Next line"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("formatted text does not contain %q: %q", want, text)
+		}
+	}
+	if strings.Index(text, "<b>验证码</b>") > strings.Index(text, "<b>发件人</b>") {
+		t.Errorf("expected verification code above sender metadata:\n%s", text)
+	}
+	for _, unwanted := range []string{"新邮件到达", "📄 <b>正文</b>", "\u200b", "\u200c", "\u034f", "\ufeff", "\n\n\n"} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("unexpected artifact %q in:\n%s", unwanted, text)
 		}
 	}
 }
@@ -145,18 +157,141 @@ func TestSendForwardsPhotoAndDocument(t *testing.T) {
 	}
 }
 
-func TestFormatMessageTruncatesByUTF16(t *testing.T) {
-	body := strings.Repeat("界&🚀", 2500)
-	texts := formatMessages(storage.Message{}, body)
-	for index, text := range texts {
-		if got := utf16Len(text); got > maxMessageUTF16 {
-			t.Fatalf("message %d UTF-16 count = %d, exceeds %d", index, got, maxMessageUTF16)
+func TestFormatMessageCollapsesLongURLs(t *testing.T) {
+	awsTrack := "https://email.awscloud.com/dc/MTEyLVRaTS03NjYAAAGI4S090K9Eo4Pq48FWvYYbEitPP3AmcuRNRYmQc7gUzJ9ifxaENzkGoj-EK4?a=1&b=2"
+	parenURL := "https://example.com/path/very-long-segment-123456789012345678901234567890"
+	text := formatMessage(storage.Message{
+		Address: "me@zzii.de",
+		From:    "AWS <no-reply@aws.com>",
+		Subject: "AWS Newsletter",
+		Text:    "AWS on X: https://x.com/awscloud\nMy Account: " + awsTrack + "\nDocs: (" + parenURL + ").",
+	})
+	wantLink := `<a href="https://email.awscloud.com/dc/MTEyLVRaTS03NjYAAAGI4S090K9Eo4Pq48FWvYYbEitPP3AmcuRNRYmQc7gUzJ9ifxaENzkGoj-EK4?a=1&amp;b=2">email.awscloud.com/dc/…</a>`
+	if !strings.Contains(text, wantLink) {
+		t.Fatalf("collapsed link not found, got:\n%s", text)
+	}
+	if !strings.Contains(text, "AWS on X: https://x.com/awscloud") {
+		t.Fatalf("short URL should stay intact, got:\n%s", text)
+	}
+	wantParen := `<a href="` + parenURL + `">example.com/path/…</a>).`
+	if !strings.Contains(text, wantParen) {
+		t.Fatalf("trailing punctuation should stay outside anchor, got:\n%s", text)
+	}
+}
+
+func TestFormatMessageExpandableAndGracefulTruncation(t *testing.T) {
+	short, truncShort := formatSingleMessage(storage.Message{}, "Hello concise mail.", false)
+	if truncShort || !strings.Contains(short, "<blockquote>Hello concise mail.</blockquote>") {
+		t.Fatalf("short body unexpected: trunc=%v\n%s", truncShort, short)
+	}
+
+	medium, truncMed := formatSingleMessage(storage.Message{}, strings.Repeat("Medium paragraph line with details.\n", 60), false)
+	if truncMed || !strings.Contains(medium, "<blockquote expandable>") {
+		t.Fatalf("medium body should use expandable quote without truncation: trunc=%v\n%s", truncMed, medium)
+	}
+
+	longURL := "https://email.awscloud.com/dc/MTEyLVRaTS03NjYAAAGI4S090" + strings.Repeat("AbCdEf0123", 25)
+	var paras []string
+	for i := 0; i < 60; i++ {
+		paras = append(paras, fmt.Sprintf("Paragraph %02d summary line.\nMore details for item %02d here: %s", i, i, longURL))
+	}
+	longBody := strings.Join(paras, "\n\n")
+	longMsg, truncLong := formatSingleMessage(storage.Message{Subject: "AWS Digest"}, longBody, true)
+	if !truncLong {
+		t.Fatal("expected long body to be truncated")
+	}
+	if !strings.Contains(longMsg, "<blockquote expandable>") || !strings.Contains(longMsg, "…</blockquote>") {
+		t.Fatalf("expected expandable truncated blockquote, got:\n%s", longMsg)
+	}
+	if !strings.Contains(longMsg, "email.html") {
+		t.Fatalf("expected email.html hint, got:\n%s", longMsg)
+	}
+	if strings.Count(longMsg, "<a href=") != strings.Count(longMsg, "</a>") {
+		t.Fatalf("unbalanced anchor tags in truncated output:\n%s", longMsg)
+	}
+	if got := visibleUTF16Len(longMsg); got > maxMessageUTF16 {
+		t.Fatalf("visible UTF-16 length = %d, exceeds %d", got, maxMessageUTF16)
+	}
+
+	stressBody := strings.Repeat("界&🚀", 2500)
+	stressMsg, truncStress := formatSingleMessage(storage.Message{}, stressBody, false)
+	if !truncStress {
+		t.Fatal("expected dense stress body to be truncated")
+	}
+	if vis := visibleUTF16Len(stressMsg); vis > maxMessageUTF16 {
+		t.Fatalf("stress visible UTF-16 = %d > %d", vis, maxMessageUTF16)
+	}
+	if len(stressMsg) > maxHTMLPayloadBytes {
+		t.Fatalf("stress raw bytes = %d > %d", len(stressMsg), maxHTMLPayloadBytes)
+	}
+}
+
+func TestSendLongEmailSendsFullBodyAttachment(t *testing.T) {
+	runCase := func(t *testing.T, msg storage.Message, wantFilename, wantSubstr string) []byte {
+		t.Helper()
+		var methods []string
+		var gotFilename string
+		var gotFileData []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			methods = append(methods, r.URL.Path)
+			if r.URL.Path == "/bottest-token/sendDocument" {
+				if err := r.ParseMultipartForm(4 << 20); err != nil {
+					t.Fatalf("parse multipart: %v", err)
+				}
+				f, hdr, err := r.FormFile("document")
+				if err != nil {
+					t.Fatalf("form file: %v", err)
+				}
+				defer f.Close()
+				gotFilename = hdr.Filename
+				gotFileData, err = io.ReadAll(f)
+				if err != nil {
+					t.Fatalf("read file: %v", err)
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		d := NewDispatcher("test-token", "-100123")
+		d.apiBase = srv.URL
+		d.client = srv.Client()
+		err := d.send(context.Background(), msg)
+		d.Close()
+		if err != nil {
+			t.Fatal(err)
 		}
+		if strings.Join(methods, ",") != "/bottest-token/sendMessage,/bottest-token/sendDocument" {
+			t.Fatalf("methods = %v, want sendMessage + sendDocument", methods)
+		}
+		if gotFilename != wantFilename {
+			t.Fatalf("attachment filename = %q, want %q", gotFilename, wantFilename)
+		}
+		if !strings.Contains(string(gotFileData), wantSubstr) {
+			t.Fatalf("uploaded document missing %q", wantSubstr)
+		}
+		return gotFileData
 	}
-	joined := strings.Join(texts, "")
-	if strings.Count(joined, "🚀") != 2500 || strings.Count(joined, "&amp;") != 2500 {
-		t.Fatal("split messages should retain the complete body")
-	}
+
+	t.Run("HTML email uploads email.html", func(t *testing.T) {
+		longText := strings.Repeat("Long email paragraph line for preview cutoff testing.\n", 80)
+		htmlBody := "<html><body><h1>Full Newsletter</h1><p>" + strings.Repeat("Details ", 400) + "UNIQUE_END_MARKER</p></body></html>"
+		raw := []byte("From: news@example.com\r\nTo: box@example.com\r\nSubject: Digest\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n" +
+			"--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + longText + "\r\n" +
+			"--alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + htmlBody + "\r\n--alt--\r\n")
+		data := runCase(t, storage.Message{Raw: raw}, "email.html", "UNIQUE_END_MARKER")
+		if !strings.HasPrefix(string(data), "<!doctype html><meta charset=\"utf-8\">\n") {
+			t.Fatalf("expected utf-8 meta prefix in email.html, got prefix %q", string(data[:min(len(data), 64)]))
+		}
+	})
+
+	t.Run("Plain text email uploads email.txt", func(t *testing.T) {
+		longBody := strings.Repeat("Plain line content 0123456789.\n", 140) + "PLAIN_END_MARKER"
+		data := runCase(t, storage.Message{Subject: "Plain Digest", Text: longBody}, "email.txt", "PLAIN_END_MARKER")
+		if string(data) != longBody {
+			t.Fatalf("email.txt content mismatch: len=%d want=%d", len(data), len(longBody))
+		}
+	})
 }
 
 func TestNotifyAndCloseConcurrent(t *testing.T) {
